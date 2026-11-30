@@ -63,6 +63,6 @@ RUN --mount=type=cache,target=/gocache/build \
 	GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 	go build -o go-synthetic ./examples/instrumentation/go-synthetic
 
-FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20260928.00_p0@sha256:521379cbafae8f38a3cc396b9abdc569872ff9c4e26e7f6dee7b564b4fd33ab3
+FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261124.00_p0@sha256:e9ed5a2b607af7b1a94355fbc31aa44ab399c8f0aae8fc7fa2cc58ad58de3fe8
 COPY --from=appbase /app/go-synthetic /bin/go-synthetic
 ENTRYPOINT ["/bin/go-synthetic"]
