@@ -14,7 +14,6 @@ All charts share global image tags and defaults from [`values.global.yaml`](valu
 | [`charts/operator/`](operator/)                     | [`manifests/operator.yaml`](../manifests/operator.yaml)                                           | Deployment manifest for `gmp-operator`, admission webhooks, and default `OperatorConfig`.             |
 | [`charts/rule-evaluator/`](rule-evaluator/)         | [`manifests/rule-evaluator.yaml`](../manifests/rule-evaluator.yaml)                               | Standalone `rule-evaluator` Deployment and RBAC manifest.                                             |
 | [`charts/datasource-syncer/`](datasource-syncer/)   | [`cmd/datasource-syncer/datasource-syncer.yaml`](../cmd/datasource-syncer/datasource-syncer.yaml) | Kubernetes `CronJob` manifest for syncing Grafana Prometheus data source OAuth2 tokens.               |
-| [`charts/inject-gmp-sidecar/`](inject-gmp-sidecar/) | [`examples/inject-gmp-sidecar.sh`](../examples/inject-gmp-sidecar.sh)                             | Helper script rendered via a YAML wrapper and extracted with `yq`.                                    |
 
 > [!NOTE]
 > In `charts/*/_helpers.tpl`, rendering with the default Helm release name (`release-name`) intentionally omits Helm-specific management labels (`app.kubernetes.io/managed-by`, `helm.sh/chart`) so the generated files in `manifests/` remain clean static Kubernetes YAML manifests.
