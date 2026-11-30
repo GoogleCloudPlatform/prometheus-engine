@@ -58,6 +58,6 @@ RUN --mount=type=cache,target=/gocache/mod \
 	cmd/config-reloader/*.go
 
 
-FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261115.00_p0@sha256:c3475356478c8ca22bc95e89024b969f4371132e31f8b9c84507140566faec4a
+FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261124.00_p0@sha256:e9ed5a2b607af7b1a94355fbc31aa44ab399c8f0aae8fc7fa2cc58ad58de3fe8
 COPY --from=buildbase /app/config-reloader /bin/config-reloader
 ENTRYPOINT ["/bin/config-reloader"]
