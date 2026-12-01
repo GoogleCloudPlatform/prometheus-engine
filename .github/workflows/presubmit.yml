@@ -30,8 +30,50 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: 'stable'
+          cache: false
       - name: Build go images
         run: make bin
+      - name: Verify go images
+        run: ./hack/verify-fips-images.sh
+  bin-arm64:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    env:
+      # All binaries except the frontend: the image that builds its UI exists
+      # for amd64 only. The release-build job cross-compiles and verifies the
+      # arm64 frontend.
+      BINARIES: config-reloader datasource-syncer gmp-migrate operator rule-evaluator go-synthetic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Build go images
+        run: make ${BINARIES}
+      - name: Verify go images
+        run: ./hack/verify-fips-images.sh $(printf 'gmp/%s ' ${BINARIES})
+      - name: Run FIPS 140-3 unit tests
+        run: GOFIPS140=v1.26.0 REQUIRE_FIPS140=1 go test ./pkg/secutil/...
+  release-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Builds every release image for linux/arm64 and linux/amd64 the way the
+      # release pipeline does. The runner has no emulator, and the script fails
+      # if it finds one, so this also shows that the builds need none.
+      - name: Build release images
+        run: REQUIRE_NO_EMULATION=1 ./hack/build-release-images.sh
   conform:
     runs-on: ubuntu-latest
     permissions:
@@ -51,7 +93,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: 'stable'
           cache: false
@@ -71,7 +113,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: 'stable'
           cache: false

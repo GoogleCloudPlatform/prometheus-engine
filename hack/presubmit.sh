@@ -142,7 +142,11 @@ update_manifests() {
 run_tests() {
 	echo ">>> running unit tests"
 	retry go mod download
-	go test $(go list ${REPO_ROOT}/... | grep -v e2e | grep -v gmpctl/data | grep -v export/bench | grep -v export/gcm)
+	# Test with the crypto configuration of the release images (see the
+	# Dockerfiles), so that the tests run in FIPS 140-3 mode. REQUIRE_FIPS140
+	# makes the tests of pkg/secutil fail if that mode is not in effect.
+	GOEXPERIMENT=noboringcrypto GOFIPS140=v1.26.0 REQUIRE_FIPS140=1 \
+		go test $(go list ${REPO_ROOT}/... | grep -v e2e | grep -v gmpctl/data | grep -v export/bench | grep -v export/gcm)
 }
 
 reformat() {
@@ -168,7 +172,8 @@ reformat() {
 
 	echo ">>> formatting bash scripts"
 	# TODO: Fix and apply this to all .sh scripts we host.
-	go tool -modfile="${REPO_ROOT}/tools/go.mod" shfmt -l -w "${REPO_ROOT}/ops/gmpctl/lib.sh" "${REPO_ROOT}/ops/gmpctl.sh" "${REPO_ROOT}/hack/presubmit.sh" "${REPO_ROOT}/hack/retry.sh"
+	go tool -modfile="${REPO_ROOT}/tools/go.mod" shfmt -l -w "${REPO_ROOT}/ops/gmpctl/lib.sh" "${REPO_ROOT}/ops/gmpctl.sh" "${REPO_ROOT}/hack/presubmit.sh" "${REPO_ROOT}/hack/retry.sh" \
+		"${REPO_ROOT}/hack/verify-fips-binary.sh" "${REPO_ROOT}/hack/verify-fips-images.sh" "${REPO_ROOT}/hack/build-release-images.sh"
 }
 
 exit_msg() {

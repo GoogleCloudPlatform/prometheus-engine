@@ -38,39 +38,32 @@ COPY tools tools
 RUN --mount=type=cache,target=/gocache/build \
 	CGO_ENABLED=0 GOBIN=/usr/local/bin ./hack/retry.sh go -C tools install github.com/mikefarah/yq/v4
 COPY charts/values.global.yaml charts/values.global.yaml
+COPY hack/verify-fips-binary.sh hack/verify-fips-binary.sh
 ARG TARGETOS
 ARG TARGETARCH
-ARG BUILDARCH
-ENV GOEXPERIMENT=boringcrypto
-ENV CGO_ENABLED=1
-ENV GOFIPS140=off
+# Build against a pinned, frozen version of the Go Cryptographic Module, in pure
+# Go. GOFIPS140 also makes fips140=on the default GODEBUG of the binary, so FIPS
+# 140-3 mode is on at run time without runtime configuration. The builder image
+# defaults to GOEXPERIMENT=boringcrypto, which cannot be combined with GOFIPS140.
+# hack/verify-fips-binary.sh checks the result: keep the version in sync with it.
+ENV GOEXPERIMENT=noboringcrypto
+ENV CGO_ENABLED=0
+ENV GOFIPS140=v1.26.0
 ENV GOOS=${TARGETOS}
 ENV GOARCH=${TARGETARCH}
 COPY cmd/operator cmd/operator
 COPY pkg pkg
 RUN --mount=type=cache,target=/gocache/build \
-	--mount=type=cache,target=/var/cache/apt,sharing=locked \
-	--mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-	if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then \
-	rm -f /etc/apt/apt.conf.d/docker-clean && \
-	apt-get update && apt-get install -y --no-install-recommends \
-	gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
-	export CC=aarch64-linux-gnu-gcc; \
-	elif [ "${TARGETARCH}" = "amd64" ] && [ "${BUILDARCH}" != "amd64" ]; then \
-	rm -f /etc/apt/apt.conf.d/docker-clean && \
-	apt-get update && apt-get install -y --no-install-recommends \
-	gcc-x86-64-linux-gnu libc6-dev-amd64-cross; \
-	export CC=x86_64-linux-gnu-gcc; \
-	fi && \
 	export GOPROXY=off && \
 	GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 	go build \
 	-ldflags="-X github.com/prometheus/common/version.Version=$(yq '.version' charts/values.global.yaml) \
 	-X github.com/prometheus/common/version.BuildDate=$(date --iso-8601=seconds)" \
 	-o operator \
-	cmd/operator/*.go
+	./cmd/operator && \
+	./hack/verify-fips-binary.sh operator
 
 
-FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261124.00_p0@sha256:e9ed5a2b607af7b1a94355fbc31aa44ab399c8f0aae8fc7fa2cc58ad58de3fe8
+FROM gke.gcr.io/gke-distroless/static:gke_distroless_20261124.00_p0@sha256:ec32f3df8c80131364c4fa4283c608c4205b456a5824ffe237d06b502d8b8c21
 COPY --from=buildbase /app/operator /bin/operator
 ENTRYPOINT ["/bin/operator"]
