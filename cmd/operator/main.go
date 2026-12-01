@@ -38,6 +38,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
 
 	"github.com/GoogleCloudPlatform/prometheus-engine/pkg/operator"
+	"github.com/GoogleCloudPlatform/prometheus-engine/pkg/secutil"
 )
 
 const (
@@ -139,6 +140,18 @@ func main() {
 	logger := zap.New(zap.Level(zapcore.Level(-*logVerbosity)))
 	ctrl.SetLogger(logger)
 	warnDeprecatedWebhookFlags(flag.CommandLine, logger)
+
+	fipsEnabled, fipsModuleVersion, err := secutil.CheckFIPS140()
+	switch {
+	case err != nil:
+		logger.Error(err, secutil.FIPS140RefusedMsg)
+		os.Exit(1)
+	case fipsEnabled:
+		logger.Info(secutil.FIPS140EnabledMsg, "module_version", fipsModuleVersion)
+	default:
+		logger.Info(secutil.FIPS140NotEnabledMsg, "module_version", fipsModuleVersion)
+	}
+
 	if err := populateMetadataDefaults(ctx, metadata.NewClient(nil), projectID, cluster, location); err != nil {
 		logger.Error(err, "unable to fetch Google Cloud metadata")
 	}

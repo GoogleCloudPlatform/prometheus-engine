@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/prometheus-engine/internal/gokitlog"
+	"github.com/GoogleCloudPlatform/prometheus-engine/pkg/secutil"
 	"github.com/oklog/run"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -64,6 +65,17 @@ func main() {
 	}
 	_ = slogCfg.Format.Set("json")
 	logger := promslog.New(slogCfg)
+
+	fipsEnabled, fipsModuleVersion, err := secutil.CheckFIPS140()
+	switch {
+	case err != nil:
+		logger.Error(secutil.FIPS140RefusedMsg, "err", err)
+		os.Exit(1)
+	case fipsEnabled:
+		logger.Info(secutil.FIPS140EnabledMsg, "module_version", fipsModuleVersion)
+	default:
+		logger.Warn(secutil.FIPS140NotEnabledMsg, "module_version", fipsModuleVersion)
+	}
 
 	if *configDirOutput != "" && *configDir == "" {
 		logger.Error("config-dir-output specified without config-dir")
