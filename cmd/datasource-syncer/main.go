@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/GoogleCloudPlatform/prometheus-engine/pkg/secutil"
 	grafana "github.com/grafana/grafana-api-golang-client"
 	"github.com/hashicorp/go-cleanhttp"
 	"github.com/prometheus/common/promslog"
@@ -71,6 +72,17 @@ func main() {
 	}
 	_ = slogCfg.Format.Set("json")
 	logger := promslog.New(slogCfg)
+
+	fipsEnabled, fipsModuleVersion, err := secutil.CheckFIPS140()
+	switch {
+	case err != nil:
+		logger.Error(secutil.FIPS140RefusedMsg, "err", err)
+		os.Exit(1)
+	case fipsEnabled:
+		logger.Info(secutil.FIPS140EnabledMsg, "module_version", fipsModuleVersion)
+	default:
+		logger.Warn(secutil.FIPS140NotEnabledMsg, "module_version", fipsModuleVersion)
+	}
 
 	if len(*datasourceUIDList) == 0 {
 		logger.Error("--datasource-uid must be set")
