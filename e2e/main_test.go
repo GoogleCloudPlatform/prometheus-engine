@@ -61,6 +61,7 @@ const (
 var (
 	projectID, location, cluster string
 	skipGCM                      bool
+	skipDeploy                   bool
 	pollDuration                 time.Duration
 
 	gcpServiceAccount string
@@ -74,6 +75,7 @@ func TestMain(m *testing.M) {
 	flag.StringVar(&location, "location", "", "The location of the Kubernetes cluster that's tested against.")
 	flag.StringVar(&cluster, "cluster", "", "The name of the Kubernetes cluster that's tested against.")
 	flag.BoolVar(&skipGCM, "skip-gcm", false, "Skip validating GCM ingested points.")
+	flag.BoolVar(&skipDeploy, "skip-deploy", false, "Run against the cluster of the current kubeconfig context as it is. Tests that deploy resources fail.")
 	flag.DurationVar(&pollDuration, "duration", 3*time.Second, "How often to poll and retry for resources.")
 
 	flag.StringVar(&gcpServiceAccount, "gcp-service-account", "", "Path to GCP service account file for usage by deployed containers.")
@@ -84,6 +86,10 @@ func TestMain(m *testing.M) {
 }
 
 func setupCluster(ctx context.Context, t testing.TB, dOpts ...deploy.DeployOption) (client.Client, *rest.Config, error) {
+	if skipDeploy {
+		return nil, nil, errors.New("this test deploys resources, which -skip-deploy does not allow")
+	}
+
 	t.Log(">>> deploying static resources")
 	restConfig, err := newRestConfig()
 	if err != nil {
