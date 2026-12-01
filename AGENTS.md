@@ -104,6 +104,12 @@ This repository contains multiple Go modules (`go.mod`, `tools/go.mod`, `ops/gmp
    * Keep the Go module cache in an image layer, not in a cache mount: every Go `Dockerfile` starts with the same preamble (`COPY go.mod go.sum ./`, `COPY hack/retry.sh`, `COPY vendor* vendor`, `ENV GOMODCACHE/GOCACHE/GOTOOLCHAIN`, `RUN … hack/retry.sh go mod download`) so BuildKit shares one module layer across all images, and the `go build` step runs with `GOPROXY=off`. Keep that preamble byte-identical across Dockerfiles, and copy `charts/`, `tools/` and sources only after it. BuildKit may garbage-collect cache mounts between `docker build` invocations (observed on GitHub runners), whereas an evicted layer is rebuilt with retries. Build tools such as `yq` are installed as native host binaries (`CGO_ENABLED=0 go -C tools install …`) before any target `GOOS`/`GOARCH` is set, so multi-arch builds do not cross-compile them. Wrap any new network download in a `Dockerfile` or CI script with `hack/retry.sh`.
 4. **Dependency Footprint**:
    * Avoid introducing external dependencies if the standard library can achieve the desired functionality, to keep the dependency footprint minimal.
+5. **Crypto Build Settings & Static Binaries**:
+   * Every Go `Dockerfile` builds in pure Go against a pinned version of the Go Cryptographic Module: `ENV GOEXPERIMENT=noboringcrypto`, `ENV CGO_ENABLED=0`, `ENV GOFIPS140=v1.26.0`. `GOFIPS140` makes FIPS 140-3 mode the run-time default of the binary. Never set `GOFIPS140` to an alias (`latest`, `certified`, `inprocess`): an alias selects a different module version depending on the toolchain.
+   * Every Go `Dockerfile` runs `hack/verify-fips-binary.sh <binary>` in the same `RUN` instruction as `go build`, and its final stage is `gke.gcr.io/gke-distroless/static` pinned by digest. The script holds the expected module version: change it only together with `GOFIPS140` in every `Dockerfile`.
+   * Build main packages by package path (`./cmd/<component>`), not by file list (`cmd/<component>/*.go`): a file list ignores build constraints.
+   * Service binaries call `secutil.CheckFIPS140()` after flag parsing, log the result with the `secutil.FIPS140*Msg` constants, and exit if it returns an error. `hack/verify-fips-images.sh` fails for a binary that does not, unless the binary is listed in its `NO_STARTUP_CHECK`.
+   * Never add a `Dockerfile` step that runs on the target platform (a `RUN` in a stage without `--platform=$BUILDPLATFORM`). Release images are built for `linux/arm64` and `linux/amd64` without an emulator; `hack/build-release-images.sh` reproduces that build.
 
 ---
 
@@ -126,3 +132,5 @@ Refer to the repository's task guides under [`.gemini/skills/`](./.gemini/skills
   * `TEST_RUN=<TestName> make e2e-only` — Re-run specific e2e tests without rebuilding images.
 * **Building Binaries & Images**: [`.gemini/skills/build-deploy.md`](./.gemini/skills/build-deploy.md)
   * `NO_DOCKER=1 make bin` — Compile all component binaries locally to `./build/bin/`.
+  * `make bin && ./hack/verify-fips-images.sh` — Build all images and audit them (build settings, no C library, startup check).
+  * `./hack/build-release-images.sh` — Build the release images for `linux/arm64` and `linux/amd64` as the release pipeline does.
