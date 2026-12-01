@@ -36,6 +36,14 @@ make e2e-exec
 ```
 This drops you into a bash terminal inside the test container environment.
 
+### Option 5: Run the FIPS 140-3 Checks against an Existing Cluster
+`TestFIPS140` can run against the cluster of the current kubeconfig context (e.g. a GKE cluster) as it is. It deploys nothing: it lists pods, reads their logs and forwards one port.
+```bash
+go test ./e2e -run '^TestFIPS140$' -v -args -skip-deploy
+```
+* **Checks**: The TLS key exchange of the operator, the `FIPS 140-3 mode is enabled` startup line of every binary with the pinned module version, and that no container was OOM-killed.
+* **Notes**: Run it soon after the pods started, because it reads the startup logs. With `-skip-deploy`, every test that deploys resources fails immediately, so nothing is deployed to the cluster by accident.
+
 ## Advanced Configurations
 
 - **Configure Parallelism**: Set `KIND_PARALLEL` (default: 5) to control how many tests run concurrently:
