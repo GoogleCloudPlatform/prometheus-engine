@@ -106,7 +106,7 @@ This repository contains multiple Go modules (`go.mod`, `tools/go.mod`, `ops/gmp
    * Avoid introducing external dependencies if the standard library can achieve the desired functionality, to keep the dependency footprint minimal.
 5. **Crypto Build Settings & Static Binaries**:
    * Every Go `Dockerfile` builds in pure Go against a pinned version of the Go Cryptographic Module: `ENV GOEXPERIMENT=noboringcrypto`, `ENV CGO_ENABLED=0`, `ENV GOFIPS140=v1.26.0`. `GOFIPS140` makes FIPS 140-3 mode the run-time default of the binary. Never set `GOFIPS140` to an alias (`latest`, `certified`, `inprocess`): an alias selects a different module version depending on the toolchain.
-   * Every Go `Dockerfile` runs `hack/verify-fips-binary.sh <binary>` in the same `RUN` instruction as `go build`, and its final stage is `gke.gcr.io/gke-distroless/static` pinned by digest. The script holds the expected module version: change it only together with `GOFIPS140` in every `Dockerfile`.
+   * Every Go `Dockerfile` runs `hack/verify-fips-binary.sh <binary>` in the same `RUN` instruction as `go build`, and its final stage is `gke.gcr.io/gke-distroless/static` pinned by digest. The script holds the expected module version: change it only together with `GOFIPS140` in every `Dockerfile` and `fips140ModuleVersion` in `e2e/fips140_test.go`.
    * Build main packages by package path (`./cmd/<component>`), not by file list (`cmd/<component>/*.go`): a file list ignores build constraints.
    * Service binaries call `secutil.CheckFIPS140()` after flag parsing, log the result with the `secutil.FIPS140*Msg` constants, and exit if it returns an error. `hack/verify-fips-images.sh` fails for a binary that does not, unless the binary is listed in its `NO_STARTUP_CHECK`.
    * Never add a `Dockerfile` step that runs on the target platform (a `RUN` in a stage without `--platform=$BUILDPLATFORM`). Release images are built for `linux/arm64` and `linux/amd64` without an emulator; `hack/build-release-images.sh` reproduces that build.
@@ -130,6 +130,7 @@ Refer to the repository's task guides under [`.gemini/skills/`](./.gemini/skills
 * **End-to-End (Kind) Testing**: [`.gemini/skills/e2e-tests.md`](./.gemini/skills/e2e-tests.md)
   * `make e2e` — Build images and run the Kind e2e test suite.
   * `TEST_RUN=<TestName> make e2e-only` — Re-run specific e2e tests without rebuilding images.
+  * `go test ./e2e -run '^TestFIPS140$' -v -args -skip-deploy` — Run the FIPS 140-3 checks against the cluster of the current kubeconfig context, without deploying anything.
 * **Building Binaries & Images**: [`.gemini/skills/build-deploy.md`](./.gemini/skills/build-deploy.md)
   * `NO_DOCKER=1 make bin` — Compile all component binaries locally to `./build/bin/`.
   * `make bin && ./hack/verify-fips-images.sh` — Build all images and audit them (build settings, no C library, startup check).
