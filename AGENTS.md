@@ -126,6 +126,7 @@ Refer to the repository's task guides under [`.gemini/skills/`](./.gemini/skills
   * `CHECK=1 make regen` — Verify no uncommitted diffs or missing license headers remain.
 * **Unit Testing**: [`.gemini/skills/unit-tests.md`](./.gemini/skills/unit-tests.md)
   * `NO_DOCKER=1 make test` — Run unit tests natively on the host (fast loop).
+  * `make test TEST_PKGS=./pkg/<path>/...` — Run the unit tests of the given packages only, in the hermetic image.
   * `go test ./pkg/<path>/... -run <TestName>` — Run targeted unit tests.
 * **End-to-End (Kind) Testing**: [`.gemini/skills/e2e-tests.md`](./.gemini/skills/e2e-tests.md)
   * `make e2e` — Build images and run the Kind e2e test suite.

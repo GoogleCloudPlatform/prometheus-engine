@@ -148,8 +148,9 @@ run_tests() {
 	# makes the tests of pkg/secutil fail if that mode is not in effect.
 	local gofips140
 	gofips140=$("${REPO_ROOT}/hack/verify-fips-binary.sh" --print-expected-gofips140)
+	# TEST_PKGS limits the run to the given packages.
 	GOEXPERIMENT=noboringcrypto GOFIPS140="${gofips140}" REQUIRE_FIPS140=1 \
-		go test $(go list ${REPO_ROOT}/... | grep -v e2e | grep -v gmpctl/data | grep -v export/bench | grep -v export/gcm)
+		go test ${TEST_PKGS:-$(go list ${REPO_ROOT}/... | grep -v e2e | grep -v gmpctl/data | grep -v export/bench | grep -v export/gcm)}
 }
 
 reformat() {

@@ -20,6 +20,7 @@ Builds a hermetic build environment using Docker to run the tests in isolation.
 make test
 ```
 * **Notes**: This guarantees all dependencies are present and avoids environmental discrepancies. Tests run with the crypto configuration of the release images (`GOFIPS140` set to the module version that `hack/verify-fips-binary.sh` requires) and `REQUIRE_FIPS140=1`, which makes the `pkg/secutil` tests fail if FIPS 140-3 mode is not in effect.
+* **Subset**: Set `TEST_PKGS` to test only the given packages, e.g. `make test TEST_PKGS=./pkg/secutil/...`. It also works with `NO_DOCKER=1`.
 
 ### Option 3: Run Specific Unit Tests
 To run specific tests or packages to debug/validate changes quickly:
