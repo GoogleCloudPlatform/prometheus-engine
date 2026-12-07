@@ -80,7 +80,9 @@ fi
 # Update our images.
 for dockerfile in "${DOCKERFILES[@]}"; do
 	release-lib::dockerfile_update_image "${dockerfile}" "google-go.pkg.dev/golang" $(echo "${go_version}" | cut -d '.' -f 1-2)
+	# Release branches that still link the C library use libc, the others static.
 	release-lib::dockerfile_update_image "${dockerfile}" "gke.gcr.io/gke-distroless/libc" "gke_distroless_"
+	release-lib::dockerfile_update_image "${dockerfile}" "gke.gcr.io/gke-distroless/static" "gke_distroless_"
 	pushd "${DIR}"
 	git add "${dockerfile}"
 	popd
