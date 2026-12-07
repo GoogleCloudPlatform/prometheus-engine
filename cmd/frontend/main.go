@@ -94,15 +94,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	fipsEnabled, fipsModuleVersion, err := secutil.CheckFIPS140()
-	switch {
-	case err != nil:
-		logger.Error(secutil.FIPS140RefusedMsg, "err", err)
+	if err := secutil.CheckFIPS140(logger); err != nil {
 		os.Exit(1)
-	case fipsEnabled:
-		logger.Info(secutil.FIPS140EnabledMsg, "module_version", fipsModuleVersion)
-	default:
-		logger.Warn(secutil.FIPS140NotEnabledMsg, "module_version", fipsModuleVersion)
 	}
 
 	metrics := prometheus.NewRegistry()
