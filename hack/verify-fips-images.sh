@@ -88,17 +88,34 @@ fail() {
 # until it exits, until its output contains the first argument (if not empty),
 # or until RUN_TIMEOUT seconds have passed. It leaves the output in
 # ${WORK}/run.log and the exit code in run_exit, which is empty if the
-# container was still running.
+# container was still running. If the container cannot be created or started,
+# for example because its binary is not executable, run_error says so and
+# ${WORK}/run.log holds the error.
 run_exit=""
+run_error=""
 run_image() {
 	local until_log=$1
 	shift
 	local deadline=$((SECONDS + RUN_TIMEOUT))
+	local running
 
-	container=$(docker run --detach --network none "$@")
+	run_exit=""
+	run_error=""
+	if ! container=$(docker create --network none "$@" 2>"${WORK}/run.log"); then
+		container=""
+		run_error="the container cannot be created"
+		return
+	fi
+	if ! docker start "${container}" >/dev/null 2>"${WORK}/run.log"; then
+		docker rm --force "${container}" >/dev/null
+		container=""
+		run_error="the container cannot be started"
+		return
+	fi
 	while ((SECONDS < deadline)); do
 		docker logs "${container}" >"${WORK}/run.log" 2>&1
-		if [[ "$(docker inspect --format '{{.State.Running}}' "${container}")" != "true" ]]; then
+		running=$(docker inspect --format '{{.State.Running}}' "${container}")
+		if [[ "${running}" != "true" ]]; then
 			break
 		fi
 		if [[ -n "${until_log}" ]] && grep -qF -- "${until_log}" "${WORK}/run.log"; then
@@ -106,13 +123,24 @@ run_image() {
 		fi
 		sleep 0.5
 	done
-	run_exit=""
-	if [[ "$(docker inspect --format '{{.State.Running}}' "${container}")" != "true" ]]; then
+	running=$(docker inspect --format '{{.State.Running}}' "${container}")
+	if [[ "${running}" != "true" ]]; then
 		run_exit=$(docker inspect --format '{{.State.ExitCode}}' "${container}")
 	fi
 	docker logs "${container}" >"${WORK}/run.log" 2>&1
 	docker rm --force "${container}" >/dev/null
 	container=""
+}
+
+# run_result describes how the last run_image ended.
+run_result() {
+	if [[ -n "${run_error}" ]]; then
+		echo "${run_error}"
+	elif [[ -n "${run_exit}" ]]; then
+		echo "exit code ${run_exit}"
+	else
+		echo "still running after ${RUN_TIMEOUT}s"
+	fi
 }
 
 audit_image() {
@@ -135,7 +163,13 @@ audit_image() {
 
 	# Checks 1 and 2 read the files of the image without running it.
 	container=$(docker create "${image}")
-	docker cp --follow-link "${container}:${entrypoint}" "${WORK}/${name}" >/dev/null
+	if ! docker cp --follow-link "${container}:${entrypoint}" "${WORK}/${name}" >/dev/null 2>"${WORK}/cp.log"; then
+		docker rm --force "${container}" >/dev/null
+		container=""
+		fail "the entrypoint ${entrypoint} cannot be copied out of the image:"
+		sed 's#^#        #' "${WORK}/cp.log" >&2
+		return
+	fi
 	docker export "${container}" | tar -t >"${WORK}/files"
 	docker rm --force "${container}" >/dev/null
 	container=""
@@ -162,8 +196,12 @@ audit_image() {
 	if [[ "${run_exit}" == "0" ]]; then
 		pass "${name} --help exits 0 on ${platform}"
 	else
-		fail "${name} --help did not exit 0 (exit code: ${run_exit:-none, still running after ${RUN_TIMEOUT}s})"
+		fail "${name} --help did not exit 0 ($(run_result))"
 		sed 's#^#        #' "${WORK}/run.log" >&2
+		if [[ -n "${run_error}" ]]; then
+			# The remaining checks need a container that starts.
+			return
+		fi
 	fi
 
 	for exempt in "${NO_STARTUP_CHECK[@]}"; do
@@ -174,8 +212,11 @@ audit_image() {
 	done
 
 	# The version comes from the binary, which check 1 compared with the pinned
-	# one, so the running process has to report that same version.
+	# one, so the running process has to report that same version. It reports
+	# crypto/fips140.Version, which leaves out the suffix that tells copies of
+	# one module version apart (v1.0.0-c2097c7c is reported as v1.0.0).
 	module_version=$(go version -m "${WORK}/${name}" 2>/dev/null | sed -n $'s/^\tbuild\tGOFIPS140=//p' || true)
+	module_version=${module_version%%-*}
 	run_image "${ENABLED_MSG}" "${image}"
 	grep -F -- "${ENABLED_MSG}" "${WORK}/run.log" >"${WORK}/enabled.log" || true
 	if [[ -n "${module_version}" ]] && grep -qF -- "${module_version}" "${WORK}/enabled.log"; then
@@ -189,7 +230,7 @@ audit_image() {
 	if [[ "${run_exit}" == "1" ]] && grep -qF -- "${REFUSED_MSG}" "${WORK}/run.log"; then
 		pass "${name} refuses to start with GODEBUG=fips140=off"
 	else
-		fail "${name} did not refuse to start with GODEBUG=fips140=off (exit code: ${run_exit:-none, still running after ${RUN_TIMEOUT}s})"
+		fail "${name} did not refuse to start with GODEBUG=fips140=off ($(run_result))"
 		sed 's#^#        #' "${WORK}/run.log" >&2
 	fi
 }
