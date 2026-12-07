@@ -15,6 +15,7 @@
 package secutil
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,8 +24,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
@@ -42,29 +45,71 @@ const (
 	requireFIPS140Env = "REQUIRE_FIPS140"
 	// fips140ChildEnv marks the re-executed test binary of TestCheckFIPS140.
 	fips140ChildEnv = "SECUTIL_FIPS140_CHILD"
-	// fips140ChildPrefix starts the line the re-executed test binary prints.
+	// fips140ChildPrefix starts the line on which the re-executed test binary
+	// prints the result of CheckFIPS140.
 	fips140ChildPrefix = "CheckFIPS140:"
 )
+
+// logLine is what CheckFIPS140 logs, as a JSON handler writes it.
+type logLine struct {
+	Level         string `json:"level"`
+	Msg           string `json:"msg"`
+	ModuleVersion string `json:"module_version"`
+	Err           string `json:"err"`
+}
 
 func requireFIPS140() bool {
 	return os.Getenv(requireFIPS140Env) == "1"
 }
 
-func TestCheckFIPS140Decision(t *testing.T) {
+func TestLogFIPS140(t *testing.T) {
+	const moduleVersion = "v9.9.9"
 	for _, tc := range []struct {
 		doc                string
 		builtWithGOFIPS140 bool
 		enabled            bool
+		want               logLine
 		wantErr            error
 	}{
-		{doc: "release build, mode on by default", builtWithGOFIPS140: true, enabled: true},
-		{doc: "release build, mode turned off at run time", builtWithGOFIPS140: true, enabled: false, wantErr: ErrFIPS140Disabled},
-		{doc: "plain build, mode off by default", builtWithGOFIPS140: false, enabled: false},
-		{doc: "plain build, mode turned on at run time", builtWithGOFIPS140: false, enabled: true},
+		{
+			doc:                "release build, mode on by default",
+			builtWithGOFIPS140: true,
+			enabled:            true,
+			want:               logLine{Level: "INFO", Msg: FIPS140EnabledMsg, ModuleVersion: moduleVersion},
+		},
+		{
+			doc:                "release build, mode turned off at run time",
+			builtWithGOFIPS140: true,
+			enabled:            false,
+			want:               logLine{Level: "ERROR", Msg: fips140RefusedMsg, Err: ErrFIPS140Disabled.Error()},
+			wantErr:            ErrFIPS140Disabled,
+		},
+		{
+			doc:                "plain build, mode off by default",
+			builtWithGOFIPS140: false,
+			enabled:            false,
+			want:               logLine{Level: "WARN", Msg: fips140NotEnabledMsg, ModuleVersion: moduleVersion},
+		},
+		{
+			doc:                "plain build, mode turned on at run time",
+			builtWithGOFIPS140: false,
+			enabled:            true,
+			want:               logLine{Level: "INFO", Msg: FIPS140EnabledMsg, ModuleVersion: moduleVersion},
+		},
 	} {
 		t.Run(tc.doc, func(t *testing.T) {
-			if err := checkFIPS140(tc.builtWithGOFIPS140, tc.enabled); !errors.Is(err, tc.wantErr) {
-				t.Errorf("checkFIPS140(%t, %t) = %v, want %v", tc.builtWithGOFIPS140, tc.enabled, err, tc.wantErr)
+			var buf bytes.Buffer
+			err := logFIPS140(slog.New(slog.NewJSONHandler(&buf, nil)), tc.builtWithGOFIPS140, tc.enabled, moduleVersion)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("logFIPS140(%t, %t) = %v, want %v", tc.builtWithGOFIPS140, tc.enabled, err, tc.wantErr)
+			}
+			// Decoding fails if more than one line was logged.
+			var got logLine
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("the log output is not one JSON object: %v\n%s", err, buf.String())
+			}
+			if got != tc.want {
+				t.Errorf("logged %+v, want %+v", got, tc.want)
 			}
 		})
 	}
@@ -97,8 +142,8 @@ func TestBuiltWithGOFIPS140(t *testing.T) {
 // the build information of the binary records GOFIPS140.
 func TestCheckFIPS140(t *testing.T) {
 	if os.Getenv(fips140ChildEnv) == "1" {
-		enabled, moduleVersion, err := CheckFIPS140()
-		fmt.Printf("%s enabled=%t module_version=%s err=%v\n", fips140ChildPrefix, enabled, moduleVersion, err)
+		err := CheckFIPS140(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+		fmt.Printf("%s %v\n", fips140ChildPrefix, err)
 		return
 	}
 
@@ -114,17 +159,20 @@ func TestCheckFIPS140(t *testing.T) {
 		t.Fatalf("locate test binary: %v", err)
 	}
 	// Only a binary built with GOFIPS140 treats turning the mode off as an error.
+	// Any other binary warns.
+	wantOff := logLine{Level: "WARN", Msg: fips140NotEnabledMsg, ModuleVersion: fips140.Version()}
 	var wantOffErr error
 	if built {
+		wantOff = logLine{Level: "ERROR", Msg: fips140RefusedMsg, Err: ErrFIPS140Disabled.Error()}
 		wantOffErr = ErrFIPS140Disabled
 	}
 	for _, tc := range []struct {
-		godebug     string
-		wantEnabled bool
-		wantErr     error
+		godebug string
+		want    logLine
+		wantErr error
 	}{
-		{godebug: "fips140=on", wantEnabled: true},
-		{godebug: "fips140=off", wantEnabled: false, wantErr: wantOffErr},
+		{godebug: "fips140=on", want: logLine{Level: "INFO", Msg: FIPS140EnabledMsg, ModuleVersion: fips140.Version()}},
+		{godebug: "fips140=off", want: wantOff, wantErr: wantOffErr},
 	} {
 		t.Run(tc.godebug, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestCheckFIPS140$")
@@ -133,9 +181,28 @@ func TestCheckFIPS140(t *testing.T) {
 			if err != nil {
 				t.Fatalf("re-execute test binary: %v\n%s", err, out)
 			}
-			want := fmt.Sprintf("%s enabled=%t module_version=%s err=%v", fips140ChildPrefix, tc.wantEnabled, fips140.Version(), tc.wantErr)
-			if !strings.Contains(string(out), want+"\n") {
-				t.Errorf("unexpected result with GODEBUG=%s\nwant line: %s\noutput:\n%s", tc.godebug, want, out)
+
+			// The child prints what CheckFIPS140 logs, and then what it returns.
+			var logged []logLine
+			var results []string
+			for line := range strings.SplitSeq(string(out), "\n") {
+				switch {
+				case strings.HasPrefix(line, "{"):
+					var l logLine
+					if err := json.Unmarshal([]byte(line), &l); err != nil {
+						t.Fatalf("decode log line %q: %v", line, err)
+					}
+					logged = append(logged, l)
+				case strings.HasPrefix(line, fips140ChildPrefix):
+					results = append(results, line)
+				}
+			}
+			if len(logged) != 1 || logged[0] != tc.want {
+				t.Errorf("with GODEBUG=%s, logged %+v, want one line: %+v\noutput:\n%s", tc.godebug, logged, tc.want, out)
+			}
+			wantResult := fmt.Sprintf("%s %v", fips140ChildPrefix, tc.wantErr)
+			if len(results) != 1 || results[0] != wantResult {
+				t.Errorf("with GODEBUG=%s, got results %q, want one: %q\noutput:\n%s", tc.godebug, results, wantResult, out)
 			}
 		})
 	}
