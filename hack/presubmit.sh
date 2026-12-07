@@ -143,9 +143,12 @@ run_tests() {
 	echo ">>> running unit tests"
 	retry go mod download
 	# Test with the crypto configuration of the release images (see the
-	# Dockerfiles), so that the tests run in FIPS 140-3 mode. REQUIRE_FIPS140
+	# Dockerfiles), so that the tests run in FIPS 140-3 mode. The module version
+	# is the one that the build gate requires of the images. REQUIRE_FIPS140
 	# makes the tests of pkg/secutil fail if that mode is not in effect.
-	GOEXPERIMENT=noboringcrypto GOFIPS140=v1.26.0 REQUIRE_FIPS140=1 \
+	local gofips140
+	gofips140=$("${REPO_ROOT}/hack/verify-fips-binary.sh" --print-expected-gofips140)
+	GOEXPERIMENT=noboringcrypto GOFIPS140="${gofips140}" REQUIRE_FIPS140=1 \
 		go test $(go list ${REPO_ROOT}/... | grep -v e2e | grep -v gmpctl/data | grep -v export/bench | grep -v export/gcm)
 }
 
