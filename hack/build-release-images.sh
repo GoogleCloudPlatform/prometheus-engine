@@ -57,6 +57,29 @@ readonly IMAGES=(
 readonly PLATFORMS="linux/arm64,linux/amd64"
 readonly BUILDER=${BUILDER:-gmp-release-build}
 
+# Reject unknown image names before anything is created or built.
+names=()
+for entry in "${IMAGES[@]}"; do
+	names+=("${entry%%:*}")
+done
+unknown=()
+for arg in "$@"; do
+	known=false
+	for name in "${names[@]}"; do
+		if [[ "${arg}" == "${name}" ]]; then
+			known=true
+		fi
+	done
+	if [[ "${known}" != "true" ]]; then
+		unknown+=("${arg}")
+	fi
+done
+if ((${#unknown[@]} > 0)); then
+	echo "Unknown release image: ${unknown[*]}" >&2
+	echo "Release images: ${names[*]}" >&2
+	exit 2
+fi
+
 OUT_DIR=${OUT_DIR:-$(mktemp -d)}
 readonly OUT_DIR
 mkdir -p "${OUT_DIR}"
@@ -67,31 +90,39 @@ if ! docker buildx inspect "${BUILDER}" >/dev/null 2>&1; then
 fi
 
 # A builder lists the platforms it can run binaries for. Without an emulator
-# that is the architecture of the host only.
+# that is the architecture of the host only. A platform that was set when the
+# builder was created is marked with "*", and a platform can have a variant,
+# such as linux/arm64/v8.
 builder_platforms=$(docker buildx inspect --bootstrap "${BUILDER}" | sed -n 's/^Platforms: *//p')
 host_arch=$(docker version --format '{{.Server.Arch}}')
-emulated=()
+foreign=()
 for platform in ${PLATFORMS//,/ }; do
 	arch=${platform#linux/}
-	if [[ "${arch}" != "${host_arch}" ]] && grep -qE "(^|[ ,])${platform}(,|\$)" <<<"${builder_platforms}"; then
-		emulated+=("${platform}")
+	if [[ "${arch}" != "${host_arch}" ]] && grep -qE "(^|[ ,])${platform}(/|\*|,|\$)" <<<"${builder_platforms}"; then
+		foreign+=("${platform}")
 	fi
 done
-echo ">> builder ${BUILDER} on ${host_arch} runs: ${builder_platforms}"
-if ((${#emulated[@]} > 0)); then
+echo ">> builder ${BUILDER} on ${host_arch} runs: ${builder_platforms:-(unknown)}"
+# Why this run does not show that the image builds need no emulation, if so.
+unproven=""
+if [[ -z "${builder_platforms}" ]]; then
+	unproven="docker buildx inspect does not list the platforms of the builder"
+elif ((${#foreign[@]} > 0)); then
+	unproven="the builder lists ${foreign[*]} among the platforms it can run"
+fi
+if [[ -n "${unproven}" ]]; then
 	if [[ "${REQUIRE_NO_EMULATION:-}" == "1" ]]; then
-		echo "The builder can emulate ${emulated[*]}, so this run cannot show that the image builds need no emulation." >&2
+		echo "REQUIRE_NO_EMULATION=1, but ${unproven}, so this run cannot show that the image builds need no emulation." >&2
 		exit 1
 	fi
-	echo ">> note: the builder can emulate ${emulated[*]}; this run does not show that the image builds need no emulation"
+	echo ">> note: ${unproven}; this run does not show that the image builds need no emulation"
 fi
 
-selected=("$@")
 built=()
 for entry in "${IMAGES[@]}"; do
 	name=${entry%%:*}
 	dockerfile=${entry#*:}
-	if ((${#selected[@]} > 0)) && [[ " ${selected[*]} " != *" ${name} "* ]]; then
+	if (($# > 0)) && [[ " $* " != *" ${name} "* ]]; then
 		continue
 	fi
 	echo ">> building ${name} for ${PLATFORMS}"
@@ -106,8 +137,4 @@ for entry in "${IMAGES[@]}"; do
 	built+=("${name}")
 done
 
-if ((${#built[@]} == 0)); then
-	echo "No release image matches: ${selected[*]}" >&2
-	exit 2
-fi
 echo "Built ${#built[@]} release images for ${PLATFORMS} in ${OUT_DIR}: ${built[*]}"
