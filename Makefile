@@ -162,14 +162,15 @@ endif
 
 .PHONY: test
 test:        ## Run unit tests. Setting NO_DOCKER=1 runs test on host machine.
+             ## Set TEST_PKGS to test only the given packages (e.g. ./pkg/secutil/...).
              ##
 	@echo ">> running unit tests"
 ifeq ($(NO_DOCKER), 1)
-	GOEXPERIMENT=noboringcrypto GOFIPS140=latest go test `go list ./... | grep -v e2e | grep -v export/bench | grep -v export/gcm`
+	GOEXPERIMENT=noboringcrypto GOFIPS140=latest go test $(or $(TEST_PKGS),`go list ./... | grep -v e2e | grep -v export/bench | grep -v export/gcm`)
 else
 	# TODO(TheSpiritXIII): Temporary env variables part of `export.go` unit tests.
 	$(call docker_build, -f ./hack/Dockerfile --target sync -o . -t gmp/hermetic \
-		--build-arg RUNCMD='./hack/presubmit.sh test' .)
+		--build-arg RUNCMD='TEST_PKGS="$(TEST_PKGS)" ./hack/presubmit.sh test' .)
 endif
 
 GCM_SECRET?=
