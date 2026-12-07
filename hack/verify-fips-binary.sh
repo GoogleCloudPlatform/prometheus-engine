@@ -27,6 +27,10 @@
 # information and the ELF headers, so it works on cross-compiled binaries.
 #
 # Usage: verify-fips-binary.sh <binary>...
+#        verify-fips-binary.sh --print-expected-gofips140
+#
+# The second form verifies nothing: it prints the version that binaries must
+# be built against, for tools that have to build or test with the same one.
 
 set -o errexit
 set -o nounset
@@ -37,8 +41,14 @@ set -o pipefail
 # changing this line together with GOFIPS140 in the Dockerfiles.
 readonly EXPECTED_GOFIPS140="v1.26.0"
 
-if (($# == 0)); then
+if (($# == 1)) && [[ "$1" == "--print-expected-gofips140" ]]; then
+	echo "${EXPECTED_GOFIPS140}"
+	exit 0
+fi
+
+if (($# == 0)) || [[ "$1" == -* ]]; then
 	echo "usage: $(basename "$0") <binary>..." >&2
+	echo "       $(basename "$0") --print-expected-gofips140" >&2
 	exit 2
 fi
 
