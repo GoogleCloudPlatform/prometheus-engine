@@ -208,7 +208,7 @@ main() {
 				update_crdgen
 				;;
 			diff)
-				git diff --exit-code go.mod go.sum '*.md' '*.go' '*.yml' '*.yaml' 'examples/inject-gmp-sidecar.sh' ||
+				git diff --exit-code go.mod go.sum '*.md' '*.go' '*.yml' '*.yaml' '*.sh' ||
 					exit_msg "diff found - ensure regenerated code is up-to-date and committed."
 				;;
 			docgen)
