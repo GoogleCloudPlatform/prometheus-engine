@@ -15,63 +15,17 @@
 package v1
 
 import (
-	"bytes"
-	"errors"
 	"strings"
 	"testing"
 
-	"github.com/GoogleCloudPlatform/prometheus-engine/manifests"
 	"github.com/google/go-cmp/cmp"
-	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
-	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	prommodel "github.com/prometheus/common/model"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
-	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
-	"k8s.io/apimachinery/pkg/util/yaml"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 )
 
-func loadOperatorConfigSchema() (*apiextensionsv1.JSONSchemaProps, error) {
-	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(manifests.CRDManifest), 4096)
-	for {
-		var crd apiextensionsv1.CustomResourceDefinition
-		if err := decoder.Decode(&crd); err != nil {
-			break
-		}
-		if crd.Name == "operatorconfigs.monitoring.googleapis.com" {
-			if len(crd.Spec.Versions) == 0 {
-				return nil, errors.New("no versions found in OperatorConfig CRD")
-			}
-			return crd.Spec.Versions[0].Schema.OpenAPIV3Schema, nil
-		}
-	}
-	return nil, errors.New("OperatorConfig CRD not found in manifests")
-}
-
 func TestOperatorConfigCRDValidation(t *testing.T) {
-	apiSchema, err := loadOperatorConfigSchema()
-	if err != nil {
-		t.Fatalf("failed to load OperatorConfig schema: %v", err)
-	}
-
-	var internalSchema apiextensions.JSONSchemaProps
-	err = apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(apiSchema, &internalSchema, nil)
-	if err != nil {
-		t.Fatalf("failed to convert schema: %v", err)
-	}
-
-	openapiValidator, _, err := validation.NewSchemaValidator(&internalSchema)
-	if err != nil {
-		t.Fatalf("failed to create OpenAPI validator: %v", err)
-	}
-
-	structural, err := structuralschema.NewStructural(&internalSchema)
-	if err != nil {
-		t.Fatalf("failed to create structural schema: %v", err)
-	}
-
-	celValidator := cel.NewValidator(structural, true, celconfig.PerCallLimit)
+	openapiValidator, structural, celValidator := compileCRDValidators(t, "operatorconfigs.monitoring.googleapis.com")
 
 	validateCRD := func(obj map[string]any) []string {
 		defaulting.PruneNonNullableNullsWithoutDefaults(obj, structural)
@@ -87,6 +41,22 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 			errs = append(errs, e.Error())
 		}
 		return errs
+	}
+
+	alertmanagerPayload := func(am map[string]any) map[string]any {
+		return map[string]any{
+			"apiVersion": "monitoring.googleapis.com/v1",
+			"kind":       "OperatorConfig",
+			"metadata": map[string]any{
+				"name":      "config",
+				"namespace": "gmp-public",
+			},
+			"rules": map[string]any{
+				"alerting": map[string]any{
+					"alertmanagers": []any{am},
+				},
+			},
+		}
 	}
 
 	tests := []struct {
@@ -146,7 +116,7 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "TLS CA secret and configMap mutually exclusive",
+			name: "valid fully-populated config with secret selectors",
 			payload: map[string]any{
 				"apiVersion": "monitoring.googleapis.com/v1",
 				"kind":       "OperatorConfig",
@@ -154,22 +124,104 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 					"name":      "config",
 					"namespace": "gmp-public",
 				},
+				"collection": map[string]any{
+					"externalLabels": map[string]any{
+						"env": "prod",
+					},
+					"compression": "gzip",
+					"credentials": map[string]any{
+						"name": "collection-sa",
+						"key":  "key.json",
+					},
+					"kubeletScraping": map[string]any{
+						"interval":              "30s",
+						"tlsInsecureSkipVerify": true,
+					},
+				},
+				"exports": []any{
+					map[string]any{
+						"url": "https://remote-write.example.com/api/v1/write",
+					},
+				},
+				"managedAlertmanager": map[string]any{
+					"configSecret": map[string]any{
+						"name": "custom-alertmanager",
+						"key":  "alertmanager.yaml",
+					},
+					"externalURL": "https://alertmanager.example.com",
+				},
+				"features": map[string]any{
+					"targetStatus": map[string]any{
+						"enabled": true,
+					},
+					"config": map[string]any{
+						"compression": "gzip",
+					},
+				},
+				"scaling": map[string]any{
+					"vpa": map[string]any{
+						"enabled": true,
+					},
+				},
 				"rules": map[string]any{
+					"externalLabels": map[string]any{
+						"region": "us-central1",
+					},
+					"queryProjectID": "my-project",
+					"generatorUrl":   "https://example.com/graph",
+					"credentials": map[string]any{
+						"name": "rules-sa",
+						"key":  "key.json",
+					},
 					"alerting": map[string]any{
 						"alertmanagers": []any{
 							map[string]any{
-								"name":      "am",
+								"name":      "am-secrets",
 								"namespace": "gmp-public",
 								"port":      9093,
+								"scheme":    "https",
+								"timeout":   "10s",
+								"authorization": map[string]any{
+									"type": "Bearer",
+									"credentials": map[string]any{
+										"name": "am-auth",
+										"key":  "token",
+									},
+								},
 								"tls": map[string]any{
 									"ca": map[string]any{
 										"secret": map[string]any{
-											"name": "my-secret",
+											"name": "am-ca",
 											"key":  "ca.crt",
 										},
+									},
+									"cert": map[string]any{
+										"secret": map[string]any{
+											"name": "am-cert",
+											"key":  "tls.crt",
+										},
+									},
+									"keySecret": map[string]any{
+										"name": "am-key",
+										"key":  "tls.key",
+									},
+								},
+							},
+							map[string]any{
+								"name":      "am-configmaps",
+								"namespace": "gmp-public",
+								"port":      "web",
+								"tls": map[string]any{
+									"ca": map[string]any{
 										"configMap": map[string]any{
-											"name": "my-configmap",
+											"name": "am-ca-cm",
 											"key":  "ca.crt",
+										},
+									},
+									"cert": map[string]any{
+										"configMap": map[string]any{
+											"name": "am-cert-cm",
+											"key":  "tls.crt",
 										},
 									},
 								},
@@ -178,7 +230,160 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 					},
 				},
 			},
+			wantManagedAlertmanager: map[string]any{
+				"configSecret": map[string]any{
+					"name": "custom-alertmanager",
+					"key":  "alertmanager.yaml",
+				},
+				"externalURL": "https://alertmanager.example.com",
+			},
+		},
+		{
+			name: "TLS CA secret and configMap mutually exclusive",
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"tls": map[string]any{
+					"ca": map[string]any{
+						"secret": map[string]any{
+							"name": "my-secret",
+							"key":  "ca.crt",
+						},
+						"configMap": map[string]any{
+							"name": "my-configmap",
+							"key":  "ca.crt",
+						},
+					},
+				},
+			}),
 			wantErrMsg: "SecretOrConfigMap fields are mutually exclusive",
+		},
+		{
+			name: "TLS Cert secret and configMap mutually exclusive",
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"tls": map[string]any{
+					"cert": map[string]any{
+						"secret": map[string]any{
+							"name": "my-secret",
+							"key":  "tls.crt",
+						},
+						"configMap": map[string]any{
+							"name": "my-configmap",
+							"key":  "tls.crt",
+						},
+					},
+				},
+			}),
+			wantErrMsg: "SecretOrConfigMap fields are mutually exclusive",
+		},
+		{
+			name: "missing collection credentials secret name",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"credentials": map[string]any{
+						"key": "key.json",
+					},
+				},
+			},
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "empty collection credentials secret name",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"credentials": map[string]any{
+						"name": "",
+						"key":  "key.json",
+					},
+				},
+			},
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "missing managedAlertmanager configSecret name",
+			payload: map[string]any{
+				"managedAlertmanager": map[string]any{
+					"configSecret": map[string]any{
+						"key": "alertmanager.yaml",
+					},
+				},
+			},
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "missing rules credentials secret name",
+			payload: map[string]any{
+				"rules": map[string]any{
+					"credentials": map[string]any{
+						"key": "key.json",
+					},
+				},
+			},
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "missing alertmanager authorization credentials secret name",
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"authorization": map[string]any{
+					"credentials": map[string]any{
+						"key": "token",
+					},
+				},
+			}),
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "missing alertmanager TLS keySecret name",
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"tls": map[string]any{
+					"keySecret": map[string]any{
+						"key": "tls.key",
+					},
+				},
+			}),
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "missing alertmanager TLS CA secret name",
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"tls": map[string]any{
+					"ca": map[string]any{
+						"secret": map[string]any{
+							"key": "ca.crt",
+						},
+					},
+				},
+			}),
+			wantErrMsg: "missing secret key selector name",
+		},
+		{
+			name: "missing alertmanager TLS Cert secret name",
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"tls": map[string]any{
+					"cert": map[string]any{
+						"secret": map[string]any{
+							"key": "tls.crt",
+						},
+					},
+				},
+			}),
+			wantErrMsg: "missing secret key selector name",
 		},
 		{
 			name: "invalid collection compression enum",
@@ -212,6 +417,61 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 			wantErrMsg: "collection.kubeletScraping.interval in body must be of type duration",
 		},
 		{
+			name: "empty kubeletScraping interval",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"kubeletScraping": map[string]any{
+						"interval": "",
+					},
+				},
+			},
+			wantErrMsg: "collection.kubeletScraping.interval in body must be of type duration",
+		},
+		{
+			name: "fractional kubeletScraping interval rejected",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"kubeletScraping": map[string]any{
+						"interval": "1.5s",
+					},
+				},
+			},
+			wantErrMsg: "collection.kubeletScraping.interval in body should match",
+		},
+		{
+			name: "negative kubeletScraping interval rejected",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"kubeletScraping": map[string]any{
+						"interval": "-5s",
+					},
+				},
+			},
+			wantErrMsg: "collection.kubeletScraping.interval in body should match",
+		},
+		{
+			name: "overflowing kubeletScraping interval rejected",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"kubeletScraping": map[string]any{
+						"interval": "10000000000s",
+					},
+				},
+			},
+			wantErrMsg: "collection.kubeletScraping.interval in body should match",
+		},
+		{
+			name: "out-of-order kubeletScraping interval units rejected",
+			payload: map[string]any{
+				"collection": map[string]any{
+					"kubeletScraping": map[string]any{
+						"interval": "1m1d",
+					},
+				},
+			},
+			wantErrMsg: "collection.kubeletScraping.interval in body should match",
+		},
+		{
 			name: "omitted kubeletScraping interval required",
 			payload: map[string]any{
 				"collection": map[string]any{
@@ -222,35 +482,19 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 		},
 		{
 			name: "invalid alertmanager timeout duration",
-			payload: map[string]any{
-				"rules": map[string]any{
-					"alerting": map[string]any{
-						"alertmanagers": []any{
-							map[string]any{
-								"name":      "am",
-								"namespace": "gmp-public",
-								"port":      9093,
-								"timeout":   "xyz",
-							},
-						},
-					},
-				},
-			},
+			payload: alertmanagerPayload(map[string]any{
+				"name":      "am",
+				"namespace": "gmp-public",
+				"port":      9093,
+				"timeout":   "xyz",
+			}),
 			wantErrMsg: "rules.alerting.alertmanagers[0].timeout in body must be of type duration",
 		},
 		{
 			name: "omitted alertmanager required fields",
-			payload: map[string]any{
-				"rules": map[string]any{
-					"alerting": map[string]any{
-						"alertmanagers": []any{
-							map[string]any{
-								"name": "am",
-							},
-						},
-					},
-				},
-			},
+			payload: alertmanagerPayload(map[string]any{
+				"name": "am",
+			}),
 			wantErrMsg: "namespace in body is required",
 		},
 		{
@@ -263,6 +507,15 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 				},
 			},
 			wantErrMsg: "collection.credentials.key in body is required",
+		},
+		{
+			name: "invalid rules generatorUrl",
+			payload: map[string]any{
+				"rules": map[string]any{
+					"generatorUrl": "http://:::",
+				},
+			},
+			wantErrMsg: "generatorUrl must be a valid URL",
 		},
 		{
 			name: "invalid exports url",
@@ -303,4 +556,24 @@ func TestOperatorConfigCRDValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("valid kubeletScraping Prometheus durations match ParseDuration", func(t *testing.T) {
+		for _, interval := range []string{"0", "500ms", "15s", "1m30s", "2h", "1d", "1w"} {
+			t.Run(interval, func(t *testing.T) {
+				errs := validateCRD(map[string]any{
+					"collection": map[string]any{
+						"kubeletScraping": map[string]any{
+							"interval": interval,
+						},
+					},
+				})
+				if len(errs) > 0 {
+					t.Errorf("expected %q to be valid in CRD, got: %s", interval, strings.Join(errs, "; "))
+				}
+				if _, err := prommodel.ParseDuration(interval); err != nil {
+					t.Errorf("expected %q to be valid in prommodel.ParseDuration, got: %v", interval, err)
+				}
+			})
+		}
+	})
 }

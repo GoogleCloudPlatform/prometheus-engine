@@ -2167,8 +2167,10 @@ spec:
                   properties:
                     interval:
                       description: The interval at which the metric endpoints are
-                        scraped.
+                        scraped. Must be a valid Prometheus duration.
                       format: duration
+                      minLength: 1
+                      pattern: ^(0|([0-9]{1,3}w)?([0-9]{1,4}d)?([0-9]{1,5}h)?([0-9]{1,7}m)?([0-9]{1,9}s)?([0-9]{1,12}ms)?)$
                       type: string
                     tlsInsecureSkipVerify:
                       description: |-

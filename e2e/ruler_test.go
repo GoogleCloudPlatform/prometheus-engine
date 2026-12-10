@@ -131,22 +131,14 @@ func testRuleEvaluatorOperatorConfig(ctx context.Context, kubeClient client.Clie
 	return func(t *testing.T) {
 		t.Log("checking rule-evaluator is configured")
 
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			t.Fatalf("get operatorconfig: %s", err)
-		}
-
-		// Configure.
-		config.Rules.ExternalLabels = map[string]string{
-			"external_key": "external_val",
-		}
-		config.Rules.GeneratorURL = "http://example.com/"
-		config.Features = features
-
-		if err := kubeClient.Update(ctx, &config); err != nil {
+		if err := updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
+			// Configure.
+			config.Rules.ExternalLabels = map[string]string{
+				"external_key": "external_val",
+			}
+			config.Rules.GeneratorURL = "http://example.com/"
+			config.Features = features
+		}); err != nil {
 			t.Fatalf("update operatorconfig: %s", err)
 		}
 	}
@@ -940,13 +932,6 @@ func testValidateRuleEvaluationMetrics(
 // createRuleEvaluatorOperatorConfig ensures an OperatorConfig can be deployed
 // that contains rule-evaluator configuration.
 func createRuleEvaluatorOperatorConfig(ctx context.Context, kubeClient client.Client, certSecretName, tokenSecretName string) error {
-	config := monitoringv1.OperatorConfig{
-		Name:      operator.NameOperatorConfig,
-		Namespace: operator.DefaultPublicNamespace,
-	}
-	if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-		return err
-	}
 	// Setup TLS secret selectors.
 	certSecret := &corev1.SecretKeySelector{
 		Name: certSecretName,
@@ -956,37 +941,34 @@ func createRuleEvaluatorOperatorConfig(ctx context.Context, kubeClient client.Cl
 	keySecret := certSecret.DeepCopy()
 	keySecret.Key = "key"
 
-	config.Rules.Alerting = monitoringv1.AlertingSpec{
-		Alertmanagers: []monitoringv1.AlertmanagerEndpoints{
-			{
-				Name:       "test-am",
-				Namespace:  "monitoring",
-				Port:       intstr.IntOrString{IntVal: 19093},
-				Timeout:    "30s",
-				APIVersion: "v2",
-				PathPrefix: "/test",
-				Scheme:     "https",
-				Authorization: &monitoringv1.Authorization{
-					Type: "Bearer",
-					Credentials: &corev1.SecretKeySelector{
-						Name: tokenSecretName,
-						Key:  "token",
+	return updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
+		config.Rules.Alerting = monitoringv1.AlertingSpec{
+			Alertmanagers: []monitoringv1.AlertmanagerEndpoints{
+				{
+					Name:       "test-am",
+					Namespace:  "monitoring",
+					Port:       intstr.IntOrString{IntVal: 19093},
+					Timeout:    "30s",
+					APIVersion: "v2",
+					PathPrefix: "/test",
+					Scheme:     "https",
+					Authorization: &monitoringv1.Authorization{
+						Type: "Bearer",
+						Credentials: &corev1.SecretKeySelector{
+							Name: tokenSecretName,
+							Key:  "token",
+						},
 					},
-				},
-				TLS: &monitoringv1.TLSConfig{
-					Cert: &monitoringv1.SecretOrConfigMap{
-						Secret: certSecret,
+					TLS: &monitoringv1.TLSConfig{
+						Cert: &monitoringv1.SecretOrConfigMap{
+							Secret: certSecret,
+						},
+						KeySecret: keySecret,
 					},
-					KeySecret: keySecret,
 				},
 			},
-		},
-	}
-
-	if err := kubeClient.Update(ctx, &config); err != nil {
-		return err
-	}
-	return nil
+		}
+	})
 }
 
 func ruleEvaluatorPod(ctx context.Context, kubeClient client.Client, namespace string) (*corev1.Pod, error) {

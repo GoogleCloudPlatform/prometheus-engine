@@ -144,7 +144,9 @@ const (
 
 // KubeletScraping allows enabling scraping of the Kubelets' metric endpoints.
 type KubeletScraping struct {
-	// The interval at which the metric endpoints are scraped.
+	// The interval at which the metric endpoints are scraped. Must be a valid Prometheus duration.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern="^(0|([0-9]{1,3}w)?([0-9]{1,4}d)?([0-9]{1,5}h)?([0-9]{1,7}m)?([0-9]{1,9}s)?([0-9]{1,12}ms)?)$"
 	// +kubebuilder:validation:Format=duration
 	Interval string `json:"interval"`
 	// TLSInsecureSkipVerify disables verifying the target cert.

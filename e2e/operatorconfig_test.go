@@ -26,7 +26,6 @@ import (
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -46,20 +45,12 @@ func TestOperatorConfigVPAUnavailable(t *testing.T) {
 	)
 
 	t.Log("enabling vertical pod autoscaling in operatorconfig")
-	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			return err
-		}
+	if err := updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
 		config.Scaling.VPA.Enabled = true
 		if config.Rules.ExternalLabels == nil {
 			config.Rules.ExternalLabels = map[string]string{}
 		}
 		config.Rules.ExternalLabels[externalLabelKey] = externalLabelValue
-		return kubeClient.Update(ctx, &config)
 	}); err != nil {
 		t.Fatalf("update operatorconfig: %s", err)
 	}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	arv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -204,7 +205,7 @@ func TestCleanupOldResources(t *testing.T) {
 				opts:   opts,
 				client: cl,
 			}
-			if err := op.cleanupOldResources(t.Context()); err != nil {
+			if _, err := op.cleanupOldResources(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -260,8 +261,12 @@ func TestCleanupOldResourcesWebhookConfigs(t *testing.T) {
 	t.Run("deletes webhook configurations from previous versions", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithObjects(webhookConfigs()...).WithObjects(unrelated.DeepCopy()).Build()
 		op := &Operator{logger: testr.New(t), opts: opts, client: cl}
-		if err := op.cleanupOldResources(t.Context()); err != nil {
+		pending, err := op.cleanupOldResources(t.Context())
+		if err != nil {
 			t.Fatal(err)
+		}
+		if len(pending) != 0 {
+			t.Errorf("expected no pending webhook configs, got %d", len(pending))
 		}
 		for _, obj := range webhookConfigs() {
 			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
@@ -273,14 +278,49 @@ func TestCleanupOldResourcesWebhookConfigs(t *testing.T) {
 		}
 	})
 
-	t.Run("succeeds when no webhook configurations exist", func(t *testing.T) {
-		op := &Operator{logger: testr.New(t), opts: opts, client: fake.NewClientBuilder().Build()}
-		if err := op.cleanupOldResources(t.Context()); err != nil {
+	t.Run("custom operator namespace also deletes hardcoded gmp-system chart webhook configurations", func(t *testing.T) {
+		const customWebhookConfigName = "gmp-operator.custom-ns.monitoring.googleapis.com"
+		customOpts := opts
+		customOpts.OperatorNamespace = "custom-ns"
+		allLegacy := []client.Object{
+			&arv1.ValidatingWebhookConfiguration{Name: "gmp-operator"},
+			&arv1.ValidatingWebhookConfiguration{Name: customWebhookConfigName},
+			&arv1.MutatingWebhookConfiguration{Name: customWebhookConfigName},
+			&arv1.ValidatingWebhookConfiguration{Name: webhookConfigName},
+			&arv1.MutatingWebhookConfiguration{Name: webhookConfigName},
+		}
+		cl := fake.NewClientBuilder().WithObjects(allLegacy...).WithObjects(unrelated.DeepCopy()).Build()
+		op := &Operator{logger: testr.New(t), opts: customOpts, client: cl}
+		pending, err := op.cleanupOldResources(t.Context())
+		if err != nil {
 			t.Fatal(err)
+		}
+		if len(pending) != 0 {
+			t.Errorf("expected no pending webhook configs, got %d", len(pending))
+		}
+		for _, obj := range allLegacy {
+			got := obj.DeepCopyObject().(client.Object)
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(obj), got); !apierrors.IsNotFound(err) {
+				t.Errorf("%T %q should be deleted, got err: %v", obj, obj.GetName(), err)
+			}
+		}
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(unrelated), &arv1.ValidatingWebhookConfiguration{}); err != nil {
+			t.Errorf("unrelated webhook configuration should be kept: %v", err)
 		}
 	})
 
-	t.Run("tolerates forbidden deletes", func(t *testing.T) {
+	t.Run("succeeds when no webhook configurations exist", func(t *testing.T) {
+		op := &Operator{logger: testr.New(t), opts: opts, client: fake.NewClientBuilder().Build()}
+		pending, err := op.cleanupOldResources(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 0 {
+			t.Errorf("expected no pending webhook configs, got %d", len(pending))
+		}
+	})
+
+	t.Run("tolerates forbidden deletes and queues them for background retry", func(t *testing.T) {
 		attempts := 0
 		cl := fake.NewClientBuilder().WithObjects(webhookConfigs()...).WithInterceptorFuncs(interceptor.Funcs{
 			Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
@@ -289,13 +329,79 @@ func TestCleanupOldResourcesWebhookConfigs(t *testing.T) {
 			},
 		}).Build()
 		op := &Operator{logger: testr.New(t), opts: opts, client: cl}
-		if err := op.cleanupOldResources(t.Context()); err != nil {
+		pending, err := op.cleanupOldResources(t.Context())
+		if err != nil {
 			t.Fatal(err)
 		}
 		// Every configuration is attempted even though earlier ones were forbidden.
 		if attempts != 3 {
 			t.Errorf("expected 3 delete attempts, got %d", attempts)
 		}
+		if len(pending) != 3 {
+			t.Errorf("expected 3 pending webhook configs, got %d", len(pending))
+		}
+	})
+
+	t.Run("retries forbidden webhook deletes in background until deleted", func(t *testing.T) {
+		// Simulate an upgrade where gmp-operator already has delete RBAC (NotFound/deleted),
+		// while gmp-operator.gmp-system.monitoring.googleapis.com initially returns Forbidden
+		// and a transient error before RBAC catches up.
+		callsPerKey := map[string]int{}
+		cl := fake.NewClientBuilder().WithObjects(webhookConfigs()...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == webhookConfigName {
+					var key string
+					switch obj.(type) {
+					case *arv1.ValidatingWebhookConfiguration:
+						key = "validating:" + obj.GetName()
+					case *arv1.MutatingWebhookConfiguration:
+						key = "mutating:" + obj.GetName()
+					}
+					callsPerKey[key]++
+					switch callsPerKey[key] {
+					case 1, 2:
+						return apierrors.NewForbidden(schema.GroupResource{Group: arv1.GroupName, Resource: "webhookconfigurations"}, obj.GetName(), errors.New("forbidden"))
+					case 3:
+						return errors.New("transient apiserver error")
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+		op := &Operator{logger: testr.New(t), opts: opts, client: cl}
+
+		pending, err := op.cleanupOldResources(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 2 {
+			t.Fatalf("expected 2 pending webhook configs after startup, got %d", len(pending))
+		}
+
+		op.retryLegacyWebhookCleanup(t.Context(), pending, time.Millisecond, 2*time.Millisecond)
+
+		for _, obj := range webhookConfigs() {
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+				t.Errorf("%T %q should be deleted after retry, got err: %v", obj, obj.GetName(), err)
+			}
+		}
+	})
+
+	t.Run("background retry stops when context is canceled", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithObjects(webhookConfigs()...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+				return apierrors.NewForbidden(schema.GroupResource{Group: arv1.GroupName, Resource: "webhookconfigurations"}, obj.GetName(), errors.New("forbidden"))
+			},
+		}).Build()
+		op := &Operator{logger: testr.New(t), opts: opts, client: cl}
+
+		pending, err := op.cleanupOldResources(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		op.retryLegacyWebhookCleanup(ctx, pending, time.Millisecond, 2*time.Millisecond)
 	})
 
 	t.Run("fails on other delete errors", func(t *testing.T) {
@@ -305,7 +411,7 @@ func TestCleanupOldResourcesWebhookConfigs(t *testing.T) {
 			},
 		}).Build()
 		op := &Operator{logger: testr.New(t), opts: opts, client: cl}
-		if err := op.cleanupOldResources(t.Context()); err == nil {
+		if _, err := op.cleanupOldResources(t.Context()); err == nil {
 			t.Fatal("expected error")
 		}
 	})

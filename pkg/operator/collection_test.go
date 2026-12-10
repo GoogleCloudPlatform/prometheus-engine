@@ -32,9 +32,12 @@ import (
 	"go.yaml.in/yaml/v4"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -634,7 +637,7 @@ func TestMakeCollectorConfig_SecretConfigsDeterministicOrder(t *testing.T) {
 		PublicNamespace:   "gmp-public",
 	})
 
-	cfg, _, err := reconciler.makeCollectorConfig(ctx, &monitoringv1.CollectionSpec{}, nil)
+	cfg, _, err := reconciler.makeCollectorConfig(ctx, &monitoringv1.OperatorConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -717,11 +720,13 @@ func TestMakeCollectorConfig_MigrationRiskDefaults(t *testing.T) {
 		PublicNamespace:   "gmp-public",
 	})
 
-	cfg, _, err := reconciler.makeCollectorConfig(ctx, &monitoringv1.CollectionSpec{
-		KubeletScraping: &monitoringv1.KubeletScraping{
-			Interval: "10s",
+	cfg, _, err := reconciler.makeCollectorConfig(ctx, &monitoringv1.OperatorConfig{
+		Collection: monitoringv1.CollectionSpec{
+			KubeletScraping: &monitoringv1.KubeletScraping{
+				Interval: "10s",
+			},
 		},
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -748,5 +753,110 @@ func TestMakeCollectorConfig_MigrationRiskDefaults(t *testing.T) {
 	}
 	if strings.Contains(string(cfgYAML), "regex: null") {
 		t.Errorf("marshaled collector config contains 'regex: null':\n%s", string(cfgYAML))
+	}
+}
+
+func TestCollectionReconcileInvalidKubeletScraping(t *testing.T) {
+	logger := testr.New(t)
+	ctx := logr.NewContext(t.Context(), logger)
+	opts := Options{
+		ProjectID:         "test-proj",
+		Location:          "test-loc",
+		Cluster:           "test-cluster",
+		OperatorNamespace: DefaultOperatorNamespace,
+		PublicNamespace:   DefaultPublicNamespace,
+	}
+
+	oc := &monitoringv1.OperatorConfig{
+		Name:       NameOperatorConfig,
+		Namespace:  opts.PublicNamespace,
+		UID:        types.UID("uid-1"),
+		Generation: 1,
+		Collection: monitoringv1.CollectionSpec{
+			KubeletScraping: &monitoringv1.KubeletScraping{
+				Interval: "1.5s",
+			},
+		},
+	}
+	pmon := &monitoringv1.PodMonitoring{
+		Name:      "prom-example",
+		Namespace: "gmp-test",
+		Spec: monitoringv1.PodMonitoringSpec{
+			Endpoints: []monitoringv1.ScrapeEndpoint{{
+				Port:     intstr.FromString("metrics"),
+				Interval: "10s",
+			}},
+		},
+	}
+	ds := &appsv1.DaemonSet{
+		Name:      NameCollector,
+		Namespace: opts.OperatorNamespace,
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{},
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "prometheus"}},
+				},
+			},
+		},
+	}
+
+	kubeClient := newFakeClientBuilder().WithObjects(oc, pmon, ds).Build()
+	fakeClock := testingclock.NewFakeClock(time.Unix(1700000000, 0))
+	reconciler := newCollectionReconciler(kubeClient, opts)
+	reconciler.clock = fakeClock
+	req := reconcile.Request{
+		Namespace: opts.PublicNamespace,
+		Name:      NameOperatorConfig,
+	}
+
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("expected invalid kubeletScraping to be handled gracefully, got error: %v", err)
+	}
+
+	// PodMonitoring scrape configs must still be written to the collector ConfigMap.
+	collectorCM := &corev1.ConfigMap{
+		Namespace: opts.OperatorNamespace,
+		Name:      NameCollector,
+	}
+	if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(collectorCM), collectorCM); err != nil {
+		t.Fatalf("get collector configmap: %v", err)
+	}
+	if !strings.Contains(collectorCM.Data["config.yaml"], "PodMonitoring/gmp-test/prom-example") {
+		t.Errorf("expected PodMonitoring job in collector configmap, got:\n%s", collectorCM.Data["config.yaml"])
+	}
+	if strings.Contains(collectorCM.Data["config.yaml"], "kubelet/metrics") {
+		t.Errorf("did not expect kubelet scrape config when interval is invalid, got:\n%s", collectorCM.Data["config.yaml"])
+	}
+
+	// Warning Events must be emitted in both operator and public namespaces.
+	var sysEvents, pubEvents eventsv1.EventList
+	if err := kubeClient.List(ctx, &sysEvents, client.InNamespace(opts.OperatorNamespace)); err != nil {
+		t.Fatalf("list system events: %v", err)
+	}
+	if err := kubeClient.List(ctx, &pubEvents, client.InNamespace(opts.PublicNamespace)); err != nil {
+		t.Fatalf("list public events: %v", err)
+	}
+	if len(sysEvents.Items) != 1 {
+		t.Fatalf("expected 1 system warning event, got %d", len(sysEvents.Items))
+	}
+	if len(pubEvents.Items) != 1 {
+		t.Fatalf("expected 1 public warning event, got %d", len(pubEvents.Items))
+	}
+	if got := pubEvents.Items[0]; got.Reason != reasonScrapeConfigError || got.Type != corev1.EventTypeWarning || !strings.Contains(got.Note, "failed to create kubelet scrape config") {
+		t.Errorf("unexpected public warning event: %+v", got)
+	}
+
+	// Re-reconciling the same generation must not emit duplicate events.
+	fakeClock.Step(time.Second)
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("unexpected error on second reconcile: %v", err)
+	}
+	sysEvents = eventsv1.EventList{}
+	if err := kubeClient.List(ctx, &sysEvents, client.InNamespace(opts.OperatorNamespace)); err != nil {
+		t.Fatalf("list system events: %v", err)
+	}
+	if len(sysEvents.Items) != 1 {
+		t.Errorf("expected 1 system warning event after duplicate reconcile, got %d", len(sysEvents.Items))
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/api"
@@ -318,14 +319,28 @@ func isVPAAvailable(ctx context.Context, logger logr.Logger, clientset apiextens
 	return true, nil
 }
 
+const (
+	legacyWebhookCleanupInitialDelay = 5 * time.Second
+	legacyWebhookCleanupMaxDelay     = 5 * time.Minute
+)
+
 // Run the reconciliation loop of the operator.
 // The passed owner references are set on cluster-wide resources created by the
 // operator.
 func (o *Operator) Run(ctx context.Context, registry prometheus.Registerer) error {
 	defer runtimeutil.HandleCrash()
 
-	if err := o.cleanupOldResources(ctx); err != nil {
+	pendingWebhooks, err := o.cleanupOldResources(ctx)
+	if err != nil {
 		return fmt.Errorf("cleanup old resources: %w", err)
+	}
+	if len(pendingWebhooks) > 0 {
+		if err := o.manager.Add(manager.RunnableFunc(func(ctx context.Context) error {
+			o.retryLegacyWebhookCleanup(ctx, pendingWebhooks, legacyWebhookCleanupInitialDelay, legacyWebhookCleanupMaxDelay)
+			return nil
+		})); err != nil {
+			return fmt.Errorf("add legacy webhook cleanup runnable: %w", err)
+		}
 	}
 	if err := setupCollectionControllers(o); err != nil {
 		return fmt.Errorf("setup collection controllers: %w", err)
@@ -349,25 +364,43 @@ func (o *Operator) Run(ctx context.Context, registry prometheus.Registerer) erro
 	return o.manager.Start(ctx)
 }
 
-func (o *Operator) cleanupOldResources(ctx context.Context) error {
-	// Delete webhook configurations installed by previous versions, which served
-	// admission webhooks. The operator no longer serves them, so leaving them in
-	// place would block or fail requests for the resources they cover.
+type legacyWebhookConfig struct {
+	kind string
+	obj  client.Object
+}
+
+func (o *Operator) legacyWebhookConfigs() []legacyWebhookConfig {
 	webhookConfigName := fmt.Sprintf("%s.%s.monitoring.googleapis.com", NameOperator, o.opts.OperatorNamespace)
-	for _, item := range []struct {
-		kind string
-		obj  client.Object
-	}{
+	configs := []legacyWebhookConfig{
 		{kind: "ValidatingWebhookConfiguration", obj: &arv1.ValidatingWebhookConfiguration{Name: "gmp-operator"}},
 		{kind: "ValidatingWebhookConfiguration", obj: &arv1.ValidatingWebhookConfiguration{Name: webhookConfigName}},
 		{kind: "MutatingWebhookConfiguration", obj: &arv1.MutatingWebhookConfiguration{Name: webhookConfigName}},
-	} {
+	}
+	// Previous chart templates hardcoded the default operator namespace in the
+	// webhook configuration name even when namespace.system was customized.
+	if o.opts.OperatorNamespace != DefaultOperatorNamespace {
+		defaultWebhookConfigName := fmt.Sprintf("%s.%s.monitoring.googleapis.com", NameOperator, DefaultOperatorNamespace)
+		configs = append(configs,
+			legacyWebhookConfig{kind: "ValidatingWebhookConfiguration", obj: &arv1.ValidatingWebhookConfiguration{Name: defaultWebhookConfigName}},
+			legacyWebhookConfig{kind: "MutatingWebhookConfiguration", obj: &arv1.MutatingWebhookConfiguration{Name: defaultWebhookConfigName}},
+		)
+	}
+	return configs
+}
+
+func (o *Operator) cleanupOldResources(ctx context.Context) ([]legacyWebhookConfig, error) {
+	// Delete webhook configurations installed by previous versions, which served
+	// admission webhooks. The operator no longer serves them, so leaving them in
+	// place would block or fail requests for the resources they cover.
+	var pendingWebhooks []legacyWebhookConfig
+	for _, item := range o.legacyWebhookConfigs() {
 		if err := o.client.Delete(ctx, item.obj); err != nil {
 			switch {
 			case apierrors.IsForbidden(err):
-				o.logger.Info("delete legacy webhook configuration was not allowed. Please remove it manually", "kind", item.kind, "name", item.obj.GetName())
+				o.logger.Info("delete legacy webhook configuration was not allowed; will retry in background. Remove it manually if webhook RBAC is intentionally omitted", "kind", item.kind, "name", item.obj.GetName())
+				pendingWebhooks = append(pendingWebhooks, item)
 			case !apierrors.IsNotFound(err):
-				return fmt.Errorf("delete legacy %s %q failed: %w", item.kind, item.obj.GetName(), err)
+				return nil, fmt.Errorf("delete legacy %s %q failed: %w", item.kind, item.obj.GetName(), err)
 			default:
 				// Noop.
 			}
@@ -376,7 +409,7 @@ func (o *Operator) cleanupOldResources(ctx context.Context) error {
 
 	// If cleanup annotations are not provided, do not clean up any further.
 	if o.opts.CleanupAnnotKey == "" {
-		return nil
+		return pendingWebhooks, nil
 	}
 
 	// Cleanup resources without the provided annotation.
@@ -387,7 +420,7 @@ func (o *Operator) cleanupOldResources(ctx context.Context) error {
 	}
 	var ds appsv1.DaemonSet
 	if err := o.client.Get(ctx, dsKey, &ds); apierrors.IsNotFound(err) {
-		return fmt.Errorf("get collector DaemonSet: %w", err)
+		return nil, fmt.Errorf("get collector DaemonSet: %w", err)
 	}
 	if _, ok := ds.Annotations[o.opts.CleanupAnnotKey]; !ok {
 		if err := o.client.Delete(ctx, &ds); err != nil {
@@ -395,7 +428,7 @@ func (o *Operator) cleanupOldResources(ctx context.Context) error {
 			case apierrors.IsForbidden(err):
 				o.logger.Info("delete collector was not allowed. Please remove it manually", "err", err)
 			case !apierrors.IsNotFound(err):
-				return fmt.Errorf("cleanup collector failed: %w", err)
+				return nil, fmt.Errorf("cleanup collector failed: %w", err)
 			default:
 				// Noop.
 			}
@@ -409,7 +442,7 @@ func (o *Operator) cleanupOldResources(ctx context.Context) error {
 	}
 	var deploy appsv1.Deployment
 	if err := o.client.Get(ctx, deployKey, &deploy); apierrors.IsNotFound(err) {
-		return fmt.Errorf("get rule-evaluator Deployment: %w", err)
+		return nil, fmt.Errorf("get rule-evaluator Deployment: %w", err)
 	}
 	if _, ok := deploy.Annotations[o.opts.CleanupAnnotKey]; !ok {
 		if err := o.client.Delete(ctx, &deploy); err != nil {
@@ -417,14 +450,57 @@ func (o *Operator) cleanupOldResources(ctx context.Context) error {
 			case apierrors.IsForbidden(err):
 				o.logger.Info("delete rule-evaluator was not allowed. Please remove it manually", "err", err)
 			case !apierrors.IsNotFound(err):
-				return fmt.Errorf("cleanup rule-evaluator failed: %w", err)
+				return nil, fmt.Errorf("cleanup rule-evaluator failed: %w", err)
 			default:
 				// Noop.
 			}
 		}
 	}
 
-	return nil
+	return pendingWebhooks, nil
+}
+
+// retryLegacyWebhookCleanup retries deleting legacy webhook configurations that
+// failed with Forbidden during startup (for example, when the operator Deployment
+// rolls out before the webhook-admin ClusterRole is updated). It runs with
+// exponential backoff until every remaining configuration is deleted or NotFound,
+// or ctx is canceled.
+func (o *Operator) retryLegacyWebhookCleanup(ctx context.Context, pending []legacyWebhookConfig, initialDelay, maxDelay time.Duration) {
+	delay := initialDelay
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	for len(pending) > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+
+		remaining := pending[:0]
+		for _, item := range pending {
+			err := o.client.Delete(ctx, item.obj.DeepCopyObject().(client.Object))
+			switch {
+			case err == nil:
+				o.logger.Info("deleted legacy webhook configuration", "kind", item.kind, "name", item.obj.GetName())
+			case apierrors.IsNotFound(err):
+				// Already removed.
+			case apierrors.IsForbidden(err):
+				o.logger.V(1).Info("delete legacy webhook configuration still not allowed; will retry", "kind", item.kind, "name", item.obj.GetName())
+				remaining = append(remaining, item)
+			default:
+				o.logger.Error(err, "delete legacy webhook configuration failed; will retry", "kind", item.kind, "name", item.obj.GetName())
+				remaining = append(remaining, item)
+			}
+		}
+		pending = remaining
+		if len(pending) == 0 {
+			return
+		}
+
+		delay = min(delay*2, maxDelay)
+		timer.Reset(delay)
+	}
 }
 
 // namespacedNamePredicate is an event filter predicate that only allows events with

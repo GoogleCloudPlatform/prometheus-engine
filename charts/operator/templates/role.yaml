@@ -179,6 +179,9 @@ rules:
   apiGroups: ["admissionregistration.k8s.io"]
   resourceNames:
   - gmp-operator.{{.Values.namespace.system}}.monitoring.googleapis.com
+  {{- if ne .Values.namespace.system "gmp-system" }}
+  - gmp-operator.gmp-system.monitoring.googleapis.com
+  {{- end }}
   - gmp-operator
   verbs: ["delete"]
 {{- end -}}

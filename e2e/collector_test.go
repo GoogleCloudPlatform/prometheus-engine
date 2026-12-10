@@ -185,30 +185,21 @@ func testCollectorOperatorConfigWithParams(
 	return func(t *testing.T) {
 		t.Log("checking collector is configured")
 
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			t.Fatalf("get operatorconfig: %s", err)
-		}
-
 		// Test propagation of the custom options.
 		var matchers []string
 		if m := matchOneOf.toMatcher(); m != "" {
 			matchers = []string{m}
 		}
-		config.Collection.Filter = monitoringv1.ExportFilters{
-			MatchOneOf:       matchers,
-			EnableMatchOneOf: enableMatchOneOf,
-		}
-		config.Collection.Compression = monitoringv1.CompressionGzip
-		config.Collection.ExternalLabels = map[string]string{
-			"external_key": externalValue,
-		}
-
-		// Update OperatorConfig.
-		if err := kubeClient.Update(ctx, &config); err != nil {
+		if err := updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
+			config.Collection.Filter = monitoringv1.ExportFilters{
+				MatchOneOf:       matchers,
+				EnableMatchOneOf: enableMatchOneOf,
+			}
+			config.Collection.Compression = monitoringv1.CompressionGzip
+			config.Collection.ExternalLabels = map[string]string{
+				"external_key": externalValue,
+			}
+		}); err != nil {
 			t.Fatalf("update operatorconfig: %s", err)
 		}
 
@@ -416,18 +407,12 @@ func testEnableTargetStatus(ctx context.Context, kubeClient client.Client) func(
 	return func(t *testing.T) {
 		t.Log("enabling target status reporting")
 
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			t.Errorf("get operatorconfig: %s", err)
-		}
-		// Enable target status reporting.
-		config.Features.TargetStatus = monitoringv1.TargetStatusSpec{
-			Enabled: true,
-		}
-		if err := kubeClient.Update(ctx, &config); err != nil {
+		if err := updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
+			// Enable target status reporting.
+			config.Features.TargetStatus = monitoringv1.TargetStatusSpec{
+				Enabled: true,
+			}
+		}); err != nil {
 			t.Errorf("updating operatorconfig: %s", err)
 		}
 	}
@@ -437,21 +422,15 @@ func testEnableKubeletScraping(ctx context.Context, kubeClient client.Client) fu
 	return func(t *testing.T) {
 		t.Log("enabling kubelet scraping")
 
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			t.Errorf("get operatorconfig: %s", err)
-		}
-		// Enable kubelet scraping.
-		// TODO(pintohutch): use ClusterNodeMonitoring instead once TLSInsecureSkipVerify is added there.
-		// Since kubelet scraping wont work in kind clusters without this option.
-		config.Collection.KubeletScraping = &monitoringv1.KubeletScraping{
-			Interval:              "5s",
-			TLSInsecureSkipVerify: true,
-		}
-		if err := kubeClient.Update(ctx, &config); err != nil {
+		if err := updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
+			// Enable kubelet scraping.
+			// TODO(pintohutch): use ClusterNodeMonitoring instead once TLSInsecureSkipVerify is added there.
+			// Since kubelet scraping wont work in kind clusters without this option.
+			config.Collection.KubeletScraping = &monitoringv1.KubeletScraping{
+				Interval:              "5s",
+				TLSInsecureSkipVerify: true,
+			}
+		}); err != nil {
 			t.Errorf("updating operatorconfig: %s", err)
 		}
 	}

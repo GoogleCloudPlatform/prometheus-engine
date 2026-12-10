@@ -37,6 +37,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -123,15 +124,26 @@ func setupCollectionControllers(op *Operator) error {
 	return nil
 }
 
+const reasonScrapeConfigError = "ScrapeConfigError"
+
 type collectionReconciler struct {
 	client client.Client
 	opts   Options
+	clock  clock.Clock
+
+	// kubeletWarned, kubeletWarnedUID, and kubeletWarnedGen identify the OperatorConfig
+	// generation for which the kubeletScraping ScrapeConfigError warning was last emitted,
+	// so it is emitted once per change.
+	kubeletWarned    bool
+	kubeletWarnedUID types.UID
+	kubeletWarnedGen int64
 }
 
 func newCollectionReconciler(c client.Client, opts Options) *collectionReconciler {
 	return &collectionReconciler{
 		client: c,
 		opts:   opts,
+		clock:  clock.RealClock{},
 	}
 }
 
@@ -169,12 +181,7 @@ func (r *collectionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 
 	// Default in memory so the collector config always has the operator's default
 	// external labels, even before OperatorConfig exists or is persisted with defaults.
-	defaulter := &operatorConfigDefaulter{
-		projectID: r.opts.ProjectID,
-		location:  r.opts.Location,
-		cluster:   r.opts.Cluster,
-	}
-	defaulter.update(&config)
+	defaultOperatorConfig(r.opts, &config)
 
 	if err := r.ensureCollectorSecrets(ctx, &config.Collection); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure collector secrets: %w", err)
@@ -184,7 +191,7 @@ func (r *collectionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 		return reconcile.Result{}, fmt.Errorf("ensure collector daemon set: %w", err)
 	}
 
-	if err := r.ensureCollectorConfig(ctx, &config.Collection, config.Features.Config.Compression, config.Exports); err != nil {
+	if err := r.ensureCollectorConfig(ctx, &config); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure collector config: %w", err)
 	}
 
@@ -275,8 +282,11 @@ func setConfigMapData(cm *corev1.ConfigMap, c monitoringv1.CompressionType, key,
 }
 
 // ensureCollectorConfig generates the collector config and creates or updates it.
-func (r *collectionReconciler) ensureCollectorConfig(ctx context.Context, spec *monitoringv1.CollectionSpec, configCompression monitoringv1.CompressionType, exports []monitoringv1.ExportSpec) error {
-	cfg, updates, err := r.makeCollectorConfig(ctx, spec, exports)
+func (r *collectionReconciler) ensureCollectorConfig(ctx context.Context, oc *monitoringv1.OperatorConfig) error {
+	spec := &oc.Collection
+	configCompression := oc.Features.Config.Compression
+
+	cfg, updates, err := r.makeCollectorConfig(ctx, oc)
 	if err != nil {
 		return fmt.Errorf("generate Prometheus config: %w", err)
 	}
@@ -347,8 +357,9 @@ type update struct {
 
 // makeCollectorConfig returns the Prometheus configuration based on the scrape configurations, the
 // list of objects to update and any error.
-func (r *collectionReconciler) makeCollectorConfig(ctx context.Context, spec *monitoringv1.CollectionSpec, exports []monitoringv1.ExportSpec) (*promconfig.Config, []update, error) {
+func (r *collectionReconciler) makeCollectorConfig(ctx context.Context, oc *monitoringv1.OperatorConfig) (*promconfig.Config, []update, error) {
 	logger, _ := logr.FromContext(ctx)
+	spec := &oc.Collection
 
 	cfg := &promconfig.Config{
 		GlobalConfig: promconfig.GlobalConfig{
@@ -360,13 +371,17 @@ func (r *collectionReconciler) makeCollectorConfig(ctx context.Context, spec *mo
 		},
 	}
 
-	var err error
-	cfg.ScrapeConfigs, err = spec.ScrapeConfigs()
+	kubeletCfgs, err := spec.ScrapeConfigs()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create kubelet scrape config: %w", err)
+		kubeletErr := fmt.Errorf("failed to create kubelet scrape config: %w", err)
+		logger.Error(kubeletErr, "invalid kubeletScraping configuration; skipping kubelet scrape configs")
+		r.warnKubeletScrapeConfigError(ctx, oc, kubeletErr)
+	} else {
+		r.kubeletWarned = false
+		cfg.ScrapeConfigs = kubeletCfgs
 	}
 
-	cfg.RemoteWriteConfigs, err = makeRemoteWriteConfig(exports)
+	cfg.RemoteWriteConfigs, err = makeRemoteWriteConfig(oc.Exports)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create export config: %w", err)
 	}
@@ -460,9 +475,10 @@ func (r *collectionReconciler) makeCollectorConfig(ctx context.Context, spec *mo
 		reservedCAdvisorJobName = "gmp-kubelet-cadvisor"
 		reservedKubeletJobName  = "gmp-kubelet-metrics"
 	)
+	kubeletScrapingActive := len(kubeletCfgs) > 0
 	// Mark status updates in batch with single timestamp.
 	for _, cnmon := range clusterNodeMons.Items {
-		if spec.KubeletScraping != nil && (cnmon.Name == reservedKubeletJobName || cnmon.Name == reservedCAdvisorJobName) {
+		if kubeletScrapingActive && (cnmon.Name == reservedKubeletJobName || cnmon.Name == reservedCAdvisorJobName) {
 			logger.Info("ClusterNodeMonitoring job %s was not applied because OperatorConfig.collector.kubeletScraping is enabled. kubeletScraping already includes the metrics in this job.", "name", cnmon.Name)
 			continue
 		}
@@ -497,6 +513,21 @@ func (r *collectionReconciler) makeCollectorConfig(ctx context.Context, spec *mo
 	})
 
 	return cfg, updates, nil
+}
+
+// warnKubeletScrapeConfigError emits Warning Events once per OperatorConfig generation
+// when collection.kubeletScraping cannot be converted into Prometheus scrape configs.
+func (r *collectionReconciler) warnKubeletScrapeConfigError(ctx context.Context, oc *monitoringv1.OperatorConfig, warnErr error) {
+	if oc == nil || oc.Name == "" {
+		return
+	}
+	if r.kubeletWarned && r.kubeletWarnedUID == oc.UID && r.kubeletWarnedGen == oc.Generation {
+		return
+	}
+	r.kubeletWarned = true
+	r.kubeletWarnedUID = oc.UID
+	r.kubeletWarnedGen = oc.Generation
+	recordWarningEvents(ctx, r.client, r.opts.OperatorNamespace, oc, "OperatorConfig", reasonScrapeConfigError, metav1.NewTime(r.clock.Now()), warnErr)
 }
 
 // makeRemoteWriteConfig generate the configs for the Prometheus remote_write feature.

@@ -391,7 +391,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `interval` _string_ | The interval at which the metric endpoints are scraped. |  | Format: duration <br /> |
+| `interval` _string_ | The interval at which the metric endpoints are scraped. Must be a valid Prometheus duration. |  | Format: duration <br />MinLength: 1 <br />Pattern: `^(0\|([0-9]\{1,3\}w)?([0-9]\{1,4\}d)?([0-9]\{1,5\}h)?([0-9]\{1,7\}m)?([0-9]\{1,9\}s)?([0-9]\{1,12\}ms)?)$` <br /> |
 | `tlsInsecureSkipVerify` _boolean_ | TLSInsecureSkipVerify disables verifying the target cert.<br />This can be useful for clusters provisioned with kubeadm. |  |  |
 
 
