@@ -128,24 +128,16 @@ google_cloud:
 			t.Fatalf("create alertmanager custom secret: %s", err)
 		}
 
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			t.Fatalf("get operatorconfig: %s", err)
-		}
-		// Update OperatorConfig alertmanager spec with secret info.
-		config.ManagedAlertmanager = &monitoringv1.ManagedAlertmanagerSpec{
-			ConfigSecret: &corev1.SecretKeySelector{
-				Name: "my-secret-name",
-				Key:  "my-secret-key",
-			},
-			ExternalURL: "https://alertmanager.mycompany.com/",
-		}
-
-		// Update OperatorConfig.
-		if err := kubeClient.Update(ctx, &config); err != nil {
+		if err := updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
+			// Update OperatorConfig alertmanager spec with secret info.
+			config.ManagedAlertmanager = &monitoringv1.ManagedAlertmanagerSpec{
+				ConfigSecret: &corev1.SecretKeySelector{
+					Name: "my-secret-name",
+					Key:  "my-secret-key",
+				},
+				ExternalURL: "https://alertmanager.mycompany.com/",
+			}
+		}); err != nil {
 			t.Fatalf("update operatorconfig: %s", err)
 		}
 

@@ -288,13 +288,7 @@ func (r *operatorConfigReconciler) ensureOperatorConfig(ctx context.Context, log
 	} else if err != nil {
 		return nil, fmt.Errorf("get operatorconfig for incoming: %q: %w", req.String(), err)
 	}
-	defaulter := &operatorConfigDefaulter{
-		projectID: r.opts.ProjectID,
-		location:  r.opts.Location,
-		cluster:   r.opts.Cluster,
-	}
-	wasUpdated := defaulter.update(config)
-	if exists && wasUpdated {
+	if defaultOperatorConfig(r.opts, config) && exists {
 		if err := r.client.Update(ctx, config); err != nil {
 			return nil, fmt.Errorf("default operatorconfig: %w", err)
 		}
@@ -812,54 +806,34 @@ func pathForSelector(namespace string, scm *monitoringv1.SecretOrConfigMap) stri
 	return ""
 }
 
-// operatorConfigDefaulter defaults OperatorConfig external labels from the operator options.
-type operatorConfigDefaulter struct {
-	projectID string
-	location  string
-	cluster   string
-}
-
-// update defaults the OperatorConfig, returning true if the OperatorConfig was updated.
-func (d *operatorConfigDefaulter) update(oc *monitoringv1.OperatorConfig) bool {
-	updated := false
-
+// defaultOperatorConfig defaults OperatorConfig external labels from the operator
+// options, returning true if the OperatorConfig was updated.
+func defaultOperatorConfig(opts Options, oc *monitoringv1.OperatorConfig) bool {
 	// Upsert projectID, location, and cluster to external labels.
 	// If not present in external labels, use the values passed to the operator.
 	// If present in external labels, this is effectively a no-op.
 	// Do this for both collection and rule-evaluator configuration.
-	var projectID, location, cluster = resolveLabels(d.projectID, d.location, d.cluster, oc.Collection.ExternalLabels)
-	collectionExpected := map[string]string{
-		export.KeyProjectID: projectID,
-		export.KeyLocation:  location,
-		export.KeyCluster:   cluster,
-	}
-	if oc.Collection.ExternalLabels == nil {
-		oc.Collection.ExternalLabels = collectionExpected
-		updated = true
-	} else {
-		for key, val := range collectionExpected {
-			if oc.Collection.ExternalLabels[key] != val {
-				oc.Collection.ExternalLabels[key] = val
-				updated = true
-			}
-		}
-	}
+	collectionUpdated := defaultExternalLabels(opts, &oc.Collection.ExternalLabels)
+	rulesUpdated := defaultExternalLabels(opts, &oc.Rules.ExternalLabels)
+	return collectionUpdated || rulesUpdated
+}
 
-	projectID, location, cluster = resolveLabels(d.projectID, d.location, d.cluster, oc.Rules.ExternalLabels)
-	rulesExpected := map[string]string{
+func defaultExternalLabels(opts Options, externalLabels *map[string]string) bool {
+	projectID, location, cluster := resolveLabels(opts.ProjectID, opts.Location, opts.Cluster, *externalLabels)
+	expected := map[string]string{
 		export.KeyProjectID: projectID,
 		export.KeyLocation:  location,
 		export.KeyCluster:   cluster,
 	}
-	if oc.Rules.ExternalLabels == nil {
-		oc.Rules.ExternalLabels = rulesExpected
-		updated = true
-	} else {
-		for key, val := range rulesExpected {
-			if oc.Rules.ExternalLabels[key] != val {
-				oc.Rules.ExternalLabels[key] = val
-				updated = true
-			}
+	if *externalLabels == nil {
+		*externalLabels = expected
+		return true
+	}
+	updated := false
+	for key, val := range expected {
+		if (*externalLabels)[key] != val {
+			(*externalLabels)[key] = val
+			updated = true
 		}
 	}
 	return updated

@@ -35,16 +35,15 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/GoogleCloudPlatform/prometheus-engine/e2e/deploy"
-	"github.com/GoogleCloudPlatform/prometheus-engine/e2e/kube"
 	"github.com/GoogleCloudPlatform/prometheus-engine/pkg/operator"
 )
 
@@ -109,10 +108,6 @@ func setupCluster(ctx context.Context, t testing.TB, dOpts ...deploy.DeployOptio
 		return nil, nil, err
 	}
 
-	t.Log(">>> waiting for operator to be deployed")
-	if err := kube.WaitForDeploymentReady(ctx, kubeClient, operator.DefaultOperatorNamespace, operator.NameOperator); err != nil {
-		return nil, nil, err
-	}
 	t.Log(">>> waiting for operator to be ready")
 	if err := deploy.WaitForOperatorReady(ctx, kubeClient); err != nil {
 		return nil, nil, err
@@ -181,6 +176,23 @@ func newMetricClient(ctx context.Context) (*gcm.MetricClient, error) {
 	return gcm.NewMetricClient(ctx, option.WithCredentialsJSON(gcmSA))
 }
 
+// updateOperatorConfig fetches the singleton OperatorConfig, applies mutate,
+// and updates it, retrying on 409 Conflict (which can race with the operator's
+// asynchronous defaulting in ensureOperatorConfig).
+func updateOperatorConfig(ctx context.Context, kubeClient client.Client, mutate func(*monitoringv1.OperatorConfig)) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		config := monitoringv1.OperatorConfig{
+			Name:      operator.NameOperatorConfig,
+			Namespace: operator.DefaultPublicNamespace,
+		}
+		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
+			return err
+		}
+		mutate(&config)
+		return kubeClient.Update(ctx, &config)
+	})
+}
+
 func configureOperatorExplicitCredentials(ctx context.Context, kubeClient client.Client) error {
 	gcmSA, err := getExplicitGCMSAJSON()
 	if err != nil {
@@ -191,17 +203,7 @@ func configureOperatorExplicitCredentials(ctx context.Context, kubeClient client
 		return err
 	}
 	// Select credentials via OperatorConfig.
-
-	// Do it in loop as update can fail if starting operator will create an
-	// empty OperatorConfig in the same time.
-	return wait.PollUntilContextCancel(ctx, 500*time.Millisecond, false, func(ctx context.Context) (bool, error) {
-		config := monitoringv1.OperatorConfig{
-			Name:      operator.NameOperatorConfig,
-			Namespace: operator.DefaultPublicNamespace,
-		}
-		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
-			return false, fmt.Errorf("get operatorconfig: %w", err)
-		}
+	return updateOperatorConfig(ctx, kubeClient, func(config *monitoringv1.OperatorConfig) {
 		config.Collection.Credentials = &corev1.SecretKeySelector{
 			Name: gcmExplicitSecretName,
 			Key:  gcmExplicitSecretKey,
@@ -210,10 +212,6 @@ func configureOperatorExplicitCredentials(ctx context.Context, kubeClient client
 			Name: gcmExplicitSecretName,
 			Key:  gcmExplicitSecretKey,
 		}
-		if err := kubeClient.Update(ctx, &config); err != nil {
-			return false, fmt.Errorf("update operatorconfig: %w", err)
-		}
-		return true, nil
 	})
 }
 
