@@ -214,7 +214,7 @@ audit_image() {
 	# The version comes from the binary, which check 1 compared with the pinned
 	# one, so the running process has to report that same version. It reports
 	# crypto/fips140.Version, which leaves out the suffix that tells copies of
-	# one module version apart (v1.0.0-c2097c7c is reported as v1.0.0).
+	# one module version apart (v1.26.0-cd900eea is reported as v1.26.0).
 	module_version=$(go version -m "${WORK}/${name}" 2>/dev/null | sed -n $'s/^\tbuild\tGOFIPS140=//p' || true)
 	module_version=${module_version%%-*}
 	run_image "${ENABLED_MSG}" "${image}"

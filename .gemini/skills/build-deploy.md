@@ -14,7 +14,7 @@ NO_DOCKER=1 make bin
 ```
 * **Compiles components**: `config-reloader`, `operator`, `rule-evaluator`, `go-synthetic`, `frontend`.
 * **Output directory**: Binaries are written to `./build/bin/`.
-* **Crypto settings**: Built with `CGO_ENABLED=0 GOFIPS140=latest`, so FIPS 140-3 mode is on by default as in the images, using the Go Cryptographic Module of the local toolchain. Only the Docker builds use the pinned module version (`GOFIPS140=v1.26.0`).
+* **Crypto settings**: Built with `CGO_ENABLED=0 GOFIPS140=latest`, so FIPS 140-3 mode is on by default as in the images, using the Go Cryptographic Module of the local toolchain. Only the Docker builds use the pinned module version (`GOFIPS140=v1.26.0-cd900eea`).
 
 ### Option 2: Build a Single Binary Locally
 To build a specific component (e.g. `operator`):

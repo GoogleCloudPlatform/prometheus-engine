@@ -37,9 +37,11 @@ set -o nounset
 set -o pipefail
 
 # The version of the Go Cryptographic Module that binaries must be built
-# against. It is deliberately not configurable: changing the module means
-# changing this line together with GOFIPS140 in the Dockerfiles.
-readonly EXPECTED_GOFIPS140="v1.26.0"
+# against, with the suffix that names the sealed copy. It is deliberately not
+# configurable: changing the module means changing this line together with
+# GOFIPS140 in the Dockerfiles. A Go release can seal the same version again
+# under a new suffix, so both can also have to change with the builder image.
+readonly EXPECTED_GOFIPS140="v1.26.0-cd900eea"
 
 if (($# == 1)) && [[ "$1" == "--print-expected-gofips140" ]]; then
 	echo "${EXPECTED_GOFIPS140}"
