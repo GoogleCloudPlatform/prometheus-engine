@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.26.11@sha256:dcf06becb8142d3ac50c4615c3230f551a4e754e885287da5f844cf899e62228 AS buildbase
+FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.26.12@sha256:316678d61ca06c78b74570b3c01bad49777d8e6bd935a5d47d3c5bd934343d49 AS buildbase
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /app
@@ -42,7 +42,7 @@ RUN if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then \
 	cmd/datasource-syncer/*.go
 
 
-FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261124.00_p0@sha256:e9ed5a2b607af7b1a94355fbc31aa44ab399c8f0aae8fc7fa2cc58ad58de3fe8
+FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261201.00_p0@sha256:90406447314e466d5a87cd93ffe3230e12ea454b6d2d05220a088caf89f69ffb
 COPY --from=buildbase /app/datasource-syncer /bin/datasource-syncer
 ENTRYPOINT ["/bin/datasource-syncer"]
 
