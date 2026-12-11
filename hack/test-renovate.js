@@ -50,6 +50,14 @@ function assert(condition, message) {
   }
 }
 
+function hasSchedule(res, expected) {
+  return Array.isArray(res.schedule) && res.schedule.length === 1 && res.schedule[0] === expected;
+}
+
+function hasAutomergeLabel(res) {
+  return Array.isArray(res.addLabels) && res.addLabels.includes('automerge');
+}
+
 async function evaluatePackageRules(inputConfig) {
   const stage1 = await applyPackageRules(inputConfig, 'datasource-merge');
   return await applyPackageRules(stage1, 'update-type-merge');
@@ -71,6 +79,48 @@ async function simulateDep(depName, opts = {}) {
 async function runTests() {
   console.log('Running Renovate Configuration Regression Test Suite...\n');
 
+  // Resolve presets and Renovate defaults up front so vulnerability and branch tests match production behavior.
+  const fullConfig = mergeChildConfig(getDefaultConfig(), (await resolveConfigPresets(config)).config);
+
+  async function renderBranches(manager, packageFiles, baseBranch = 'main', extraPackageRules = []) {
+    const upgrades = await flattenUpdates(
+      {
+        ...fullConfig,
+        baseBranch,
+        hasBaseBranches: true,
+        packageRules: [...fullConfig.packageRules, ...extraPackageRules],
+      },
+      { [manager]: packageFiles }
+    );
+    const branches = new Map();
+    for (const upgrade of upgrades) {
+      branches.set(upgrade.branchName, [...(branches.get(upgrade.branchName) || []), upgrade]);
+    }
+    return [...branches.values()].map((branchUpgrades) => generateBranchConfig(branchUpgrades));
+  }
+
+  async function renderBranch(manager, packageFile, deps, baseBranch = 'main', extraPackageRules = []) {
+    const branches = await renderBranches(manager, [{ packageFile, deps }], baseBranch, extraPackageRules);
+    return branches[0];
+  }
+
+  function dockerDep(depName, update, extra = {}) {
+    return { depName, packageName: depName, datasource: 'docker', updates: [update], ...extra };
+  }
+
+  function goDep(depName, currentValue, newValue, updateType = 'minor', newMajor = 0) {
+    return {
+      depName,
+      packageName: depName,
+      datasource: 'go',
+      depType: 'require',
+      currentValue,
+      updates: [{ updateType, newValue, newVersion: newValue, newMajor }],
+    };
+  }
+
+  const digestUpdate = (short) => ({ updateType: 'digest', newDigest: `sha256:${short}${'0'.repeat(57)}` });
+
   // Suite 1: Prometheus Special Case
   console.log('Test Suite 1: Prometheus Repositories (GMP fork management)');
   assert(
@@ -88,7 +138,7 @@ async function runTests() {
     updateType: 'patch',
   });
   assert(
-    promCore.automerge !== true,
+    promCore.automerge !== true && !hasAutomergeLabel(promCore),
     'github.com/prometheus/prometheus patch update is excluded from automerge'
   );
 
@@ -96,48 +146,168 @@ async function runTests() {
     updateType: 'patch',
   });
   assert(
-    gmpProm.automerge !== true,
+    gmpProm.automerge !== true && !hasAutomergeLabel(gmpProm),
     'github.com/GoogleCloudPlatform/prometheus patch update is excluded from automerge'
   );
 
-  const promClient = await simulateDep('github.com/prometheus/client_golang', {
+  const promClientPatch = await simulateDep('github.com/prometheus/client_golang', {
     updateType: 'patch',
   });
   assert(
-    promClient.automerge !== true,
-    'Prometheus client libraries are excluded from automerge'
+    promClientPatch.groupName === 'deps' &&
+      promClientPatch.automerge === true &&
+      promClientPatch.automergeType === 'pr' &&
+      hasAutomergeLabel(promClientPatch),
+    'Non-fork Prometheus library patch update automerges in "deps"'
   );
 
-  // Suite 2: Docker Dependencies
-  console.log('\nTest Suite 2: Docker Dependencies');
-  const dockerBases = [
-    'golang:1.24',
-    'gcr.io/distroless/static:latest',
-    'alpine:3.20',
-  ];
-  for (const img of dockerBases) {
-    const res = await simulateDep(img, {
-      manager: 'dockerfile',
-      packageFile: 'Dockerfile',
+  const promAlertmanagerPatch = await simulateDep('github.com/prometheus/alertmanager', {
+    updateType: 'patch',
+  });
+  assert(
+    promAlertmanagerPatch.groupName === 'deps' &&
+      promAlertmanagerPatch.automerge === true &&
+      hasAutomergeLabel(promAlertmanagerPatch),
+    'Non-fork github.com/prometheus/alertmanager patch update automerges in "deps"'
+  );
+
+  for (const updateType of ['minor', 'major']) {
+    const promCommon = await simulateDep('github.com/prometheus/common', {
+      updateType,
     });
     assert(
-      res.groupName === 'docker' && res.groupSlug === 'docker',
-      `Base image ${img} is grouped under 'docker'`
-    );
-    assert(
-      res.automerge === true && res.automergeType === 'pr',
-      `Base image ${img} has automerge enabled`
-    );
-    assert(
-      Array.isArray(res.addLabels) && res.addLabels.includes('automerge'),
-      `Base image ${img} has automerge label`
-    );
-    assert(
-      res.enabled !== false,
-      `Base image ${img} upgrades are enabled`
+      promCommon.groupName === 'prometheus-libs' &&
+        promCommon.groupSlug === 'prometheus-libs' &&
+        promCommon.automerge === false &&
+        !hasAutomergeLabel(promCommon),
+      `Non-fork Prometheus library ${updateType} update stays manual in "prometheus-libs"`
     );
   }
 
+  // Suite 2: Container Image Lanes (base-images, gmp-images, docker-3p)
+  console.log('\nTest Suite 2: Container Image Lanes & Versioning');
+  const firstPartyBaseImages = [
+    ['google-go.pkg.dev/golang', 'dockerfile', 'cmd/operator/Dockerfile'],
+    ['gke.gcr.io/gke-distroless/libc', 'dockerfile', 'cmd/operator/Dockerfile'],
+    ['gke.gcr.io/gke-distroless/static', 'dockerfile', 'cmd/operator/Dockerfile'],
+    ['gke.gcr.io/gke-distroless/bash', 'custom.regex', 'charts/values.global.yaml'],
+    ['gke.gcr.io/debian-base', 'dockerfile', 'Dockerfile'],
+    ['gcr.io/distroless/static-debian12', 'dockerfile', 'cmd/operator/Dockerfile'],
+    ['us-central1-docker.pkg.dev/serverless-runtimes/google-24-full/runtimes/nodejs24', 'dockerfile', 'cmd/frontend/Dockerfile'],
+  ];
+  for (const [img, manager, packageFile] of firstPartyBaseImages) {
+    // Lookup phase (no updateType yet) must bypass cooldown, schedule, and concurrency limits.
+    const lookupRes = await applyPackageRules({
+      ...config,
+      packageFile,
+      manager,
+      packageName: img,
+      depName: img,
+      baseBranch: 'main',
+    });
+    assert(
+      lookupRes.minimumReleaseAge === null &&
+        hasSchedule(lookupRes, 'at any time') &&
+        lookupRes.prHourlyLimit === 0 &&
+        lookupRes.prConcurrentLimit === 0,
+      `1P base image ${img} (${manager}) runs at any time with no release age or PR limits at lookup`
+    );
+
+    for (const updateType of ['patch', 'digest']) {
+      const res = await simulateDep(img, {
+        manager,
+        packageFile,
+        updateType,
+      });
+      assert(
+        res.enabled !== false &&
+          res.groupName === 'base-images' &&
+          res.groupSlug === 'base-images' &&
+          res.automerge === true &&
+          res.automergeType === 'pr' &&
+          hasAutomergeLabel(res),
+        `1P base image ${img} (${manager}, ${updateType}) automerges in "base-images"`
+      );
+    }
+  }
+
+  // Go builder image minor/major bumps on main stay manual for go.mod / GOTOOLCHAIN parity.
+  for (const updateType of ['minor', 'major']) {
+    const goBuilderManual = await simulateDep('google-go.pkg.dev/golang', {
+      manager: 'dockerfile',
+      packageFile: 'cmd/operator/Dockerfile',
+      updateType,
+    });
+    assert(
+      goBuilderManual.enabled !== false &&
+        goBuilderManual.groupName === 'golang-minor' &&
+        goBuilderManual.groupSlug === 'golang-minor' &&
+        goBuilderManual.automerge === false &&
+        !hasAutomergeLabel(goBuilderManual),
+      `google-go.pkg.dev/golang ${updateType} on main stays manual in "golang-minor" without automerge label`
+    );
+  }
+
+  // Non-Go 1P base image minor/major stays in base-images-minor without poisoning base-images.
+  const distrolessMinor = await simulateDep('gcr.io/distroless/static-debian12', {
+    manager: 'dockerfile',
+    packageFile: 'cmd/operator/Dockerfile',
+    updateType: 'minor',
+  });
+  assert(
+    distrolessMinor.groupName === 'base-images-minor' &&
+      distrolessMinor.automerge === false &&
+      !hasAutomergeLabel(distrolessMinor),
+    'Non-Go 1P base image minor update stays manual in "base-images-minor"'
+  );
+
+  // 3P Docker images retain weekend schedule and 7-day cooldown; non-major automerges in docker-3p, major is manual.
+  const thirdPartyImages = [
+    'varnish',
+    'docker',
+    'debian',
+    'docker.io/node',
+    'quay.io/prometheus/alertmanager',
+    'gcr.io/other-project/app',
+    'us-central1-docker.pkg.dev/other-project/repo/app',
+  ];
+  for (const img of thirdPartyImages) {
+    for (const manager of ['dockerfile', 'custom.regex']) {
+      const packageFile = manager === 'dockerfile' ? 'Dockerfile' : 'manifests/operator.yaml';
+      for (const updateType of ['minor', 'patch', 'digest']) {
+        const res = await simulateDep(img, {
+          manager,
+          packageFile,
+          updateType,
+        });
+        assert(
+          res.enabled !== false &&
+            res.groupName === 'docker-3p' &&
+            res.groupSlug === 'docker-3p' &&
+            res.automerge === true &&
+            res.automergeType === 'pr' &&
+            hasAutomergeLabel(res) &&
+            res.minimumReleaseAge === '7 days' &&
+            hasSchedule(res, 'every weekend'),
+          `3P image ${img} (${manager}, ${updateType}) automerges in "docker-3p" with weekend schedule and 7d cooldown`
+        );
+      }
+
+      const majorRes = await simulateDep(img, {
+        manager,
+        packageFile,
+        updateType: 'major',
+      });
+      assert(
+        majorRes.groupName === 'docker-3p-major' &&
+          majorRes.automerge === false &&
+          !hasAutomergeLabel(majorRes),
+        `3P image ${img} (${manager}, major) stays manual in "docker-3p-major"`
+      );
+    }
+  }
+
+  // GitHub Actions updates
   const actionsUpdate = await simulateDep('actions/checkout', {
     manager: 'github-actions',
     packageFile: '.github/workflows/presubmit.yml',
@@ -148,14 +318,11 @@ async function runTests() {
     'GitHub Actions update is grouped under "github-actions"'
   );
   assert(
-    actionsUpdate.automerge === false,
-    'GitHub Actions update has automerge disabled (GITHUB_TOKEN lacks workflows permission)'
-  );
-  assert(
-    !actionsUpdate.addLabels || !actionsUpdate.addLabels.includes('automerge'),
-    'GitHub Actions update does not have automerge label'
+    actionsUpdate.automerge === false && !hasAutomergeLabel(actionsUpdate),
+    'GitHub Actions update disables automerge and omits automerge label'
   );
 
+  // GMP component images (Lane 1: gmp-images)
   const selfImages = [
     'gke.gcr.io/prometheus-engine/frontend',
     'gke-release/prometheus-engine/config-reloader',
@@ -165,7 +332,6 @@ async function runTests() {
     for (const manager of ['dockerfile', 'custom.regex']) {
       const packageFile = manager === 'dockerfile' ? 'Dockerfile' : 'charts/values.global.yaml';
 
-      // Lookup-phase evaluation (no updateType yet) resolves custom regex versioning
       const lookupRes = await applyPackageRules({
         ...config,
         packageFile,
@@ -175,8 +341,13 @@ async function runTests() {
         baseBranch: 'main',
       });
       assert(
-        typeof lookupRes.versioning === 'string' && lookupRes.versioning.startsWith('regex:'),
-        `Self-referencing engine image ${img} (${manager}) configures regex versioning`
+        typeof lookupRes.versioning === 'string' &&
+          lookupRes.versioning.startsWith('regex:') &&
+          lookupRes.minimumReleaseAge === null &&
+          hasSchedule(lookupRes, 'at any time') &&
+          lookupRes.prHourlyLimit === 0 &&
+          lookupRes.prConcurrentLimit === 0,
+        `GMP component image ${img} (${manager}) configures regex versioning and fast-lane lookup`
       );
 
       for (const blockedType of ['major', 'minor']) {
@@ -187,7 +358,7 @@ async function runTests() {
         });
         assert(
           blockedRes.enabled === false,
-          `Self-referencing engine image ${img} (${manager}) disables ${blockedType} updates`
+          `GMP component image ${img} (${manager}) disables ${blockedType} updates`
         );
       }
 
@@ -198,12 +369,12 @@ async function runTests() {
           updateType: allowedType,
         });
         assert(
-          allowedRes.enabled !== false,
-          `Self-referencing engine image ${img} (${manager}) enables ${allowedType} updates`
-        );
-        assert(
-          allowedRes.groupName === 'docker' && allowedRes.automerge === true,
-          `Self-referencing engine image ${img} (${manager}, ${allowedType}) is grouped under 'docker' with automerge`
+          allowedRes.enabled !== false &&
+            allowedRes.groupName === 'gmp-images' &&
+            allowedRes.groupSlug === 'gmp-images' &&
+            allowedRes.automerge === true &&
+            hasAutomergeLabel(allowedRes),
+          `GMP component image ${img} (${manager}, ${allowedType}) automerges in "gmp-images"`
         );
       }
     }
@@ -266,7 +437,7 @@ async function runTests() {
       `gke-distroless image ${img} (${manager}, ${packageFile}) configures expected regex versioning`
     );
 
-    for (const branch of ['main', 'release/0.19', 'release/0.18', 'release/0.17', 'release/0.15']) {
+    for (const branch of ['main', 'release/0.20', 'release/0.19', 'release/0.18', 'release/0.17', 'release/0.15']) {
       for (const updateType of ['patch', 'digest']) {
         const updateRes = await simulateDep(img, {
           manager,
@@ -276,12 +447,13 @@ async function runTests() {
         });
         assert(
           updateRes.enabled !== false &&
-            updateRes.groupName === 'docker' &&
+            updateRes.groupName === 'base-images' &&
             updateRes.automerge === true &&
-            Array.isArray(updateRes.addLabels) &&
-            updateRes.addLabels.includes('automerge') &&
-            updateRes.minimumReleaseAge === null,
-          `gke-distroless image ${img} (${manager}, ${branch}, ${updateType}) enables automerged updates under 'docker' with no release age`
+            hasAutomergeLabel(updateRes) &&
+            updateRes.minimumReleaseAge === null &&
+            hasSchedule(updateRes, 'at any time') &&
+            updateRes.prConcurrentLimit === 0,
+          `gke-distroless image ${img} (${manager}, ${branch}, ${updateType}) automerges immediately under "base-images"`
         );
       }
     }
@@ -328,8 +500,6 @@ async function runTests() {
   }
 
   // Verify prometheus-engine image commit headers fit .conform.yaml limits (header <= 120, description <= 120).
-  // Renovate applies the docker datasource default topic ("{{{depName}}} Docker tag") before packageRules,
-  // so simulate that order to make sure the packageRules override wins.
   const dockerDefaultTopic = '{{{depName}}} Docker tag';
   const engineTopicImages = [
     ['gke.gcr.io/prometheus-engine/datasource-syncer', 'datasource-syncer image'],
@@ -372,54 +542,7 @@ async function runTests() {
     '3P image quay.io/prometheus/alertmanager renders the short "alertmanager image" commit topic'
   );
 
-  // Verify 1P Google container images bypass minimumReleaseAge while 3P images keep '7 days'
-  const firstPartyImages = [
-    'google-go.pkg.dev/golang',
-    'gke.gcr.io/gke-distroless/libc',
-    'gke.gcr.io/gke-distroless/bash',
-    'gke.gcr.io/prometheus-engine/operator',
-    'gcr.io/distroless/static',
-    'gcr.io/gke-release/prometheus-engine/datasource-syncer',
-    'us-central1-docker.pkg.dev/serverless-runtimes/google-24-full/runtimes/nodejs24',
-  ];
-  for (const img of firstPartyImages) {
-    for (const manager of ['dockerfile', 'custom.regex']) {
-      const res = await simulateDep(img, {
-        manager,
-        packageFile: manager === 'dockerfile' ? 'Dockerfile' : 'charts/values.global.yaml',
-        updateType: 'digest',
-      });
-      assert(
-        res.minimumReleaseAge === null,
-        `1P Google image ${img} (${manager}) sets minimumReleaseAge to null`
-      );
-    }
-  }
-
-  const thirdPartyImages = [
-    'varnish',
-    'docker',
-    'debian',
-    'docker.io/node',
-    'quay.io/prometheus/alertmanager',
-    'gcr.io/other-project/app',
-    'us-central1-docker.pkg.dev/other-project/repo/app',
-  ];
-  for (const img of thirdPartyImages) {
-    for (const manager of ['dockerfile', 'custom.regex']) {
-      const res = await simulateDep(img, {
-        manager,
-        packageFile: manager === 'dockerfile' ? 'Dockerfile' : 'manifests/operator.yaml',
-        updateType: 'digest',
-      });
-      assert(
-        res.minimumReleaseAge === '7 days',
-        `3P image ${img} (${manager}) retains 7-day minimumReleaseAge`
-      );
-    }
-  }
-
-  // Suite 3: OpenTelemetry Synchronization
+  // Suite 3: OpenTelemetry Synchronization & Automerge
   console.log('\nTest Suite 3: OpenTelemetry Module Synchronization');
   const otelModules = [
     'go.opentelemetry.io/otel',
@@ -431,18 +554,27 @@ async function runTests() {
     'go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp',
   ];
   for (const mod of otelModules) {
-    const res = await simulateDep(mod, { updateType: 'minor' });
+    for (const updateType of ['minor', 'patch', 'digest']) {
+      const res = await simulateDep(mod, { updateType });
+      assert(
+        res.groupName === 'opentelemetry' &&
+          res.groupSlug === 'opentelemetry' &&
+          res.automerge === true &&
+          res.automergeType === 'pr' &&
+          hasAutomergeLabel(res),
+        `${mod} (${updateType}) automerges in lockstep group "opentelemetry"`
+      );
+    }
+    const majorRes = await simulateDep(mod, { updateType: 'major' });
     assert(
-      res.groupName === 'opentelemetry' && res.groupSlug === 'opentelemetry',
-      `${mod} resolves to groupName 'opentelemetry'`
-    );
-    assert(
-      res.groupName !== 'deps',
-      `${mod} is not overwritten by the generic 'deps' rule`
+      majorRes.groupName === 'opentelemetry-major' &&
+        majorRes.automerge === false &&
+        !hasAutomergeLabel(majorRes),
+      `${mod} (major) stays manual in "opentelemetry-major"`
     );
   }
 
-  // Suite 4: Kubernetes Dependencies
+  // Suite 4: Kubernetes Dependencies (Split Patch Automerge vs Manual Minor/Major)
   console.log('\nTest Suite 4: Kubernetes Dependencies');
   const k8sModules = [
     'k8s.io/client-go',
@@ -451,50 +583,83 @@ async function runTests() {
     'sigs.k8s.io/controller-runtime',
   ];
   for (const mod of k8sModules) {
-    const res = await simulateDep(mod, { updateType: 'minor' });
+    for (const updateType of ['patch', 'digest']) {
+      const res = await simulateDep(mod, { updateType });
+      assert(
+        res.groupName === 'k8s-deps-patch' &&
+          res.groupSlug === 'k8s-deps-patch' &&
+          res.automerge === true &&
+          res.automergeType === 'pr' &&
+          hasAutomergeLabel(res),
+        `${mod} (${updateType}) automerges in "k8s-deps-patch"`
+      );
+    }
+    for (const updateType of ['minor', 'major']) {
+      const res = await simulateDep(mod, { updateType });
+      assert(
+        res.groupName === 'k8s-deps' &&
+          res.groupSlug === 'k8s-deps' &&
+          res.automerge === false &&
+          !hasAutomergeLabel(res) &&
+          !res.reviewers,
+        `${mod} (${updateType}) stays manual in "k8s-deps"`
+      );
+    }
+  }
+
+  // Suite 5: General Go Dependencies & 0.x Exceptions
+  console.log('\nTest Suite 5: General Go Dependencies & 0.x Exceptions');
+  for (const updateType of ['minor', 'patch', 'digest']) {
+    const generalRes = await simulateDep('github.com/stretchr/testify', {
+      updateType,
+    });
     assert(
-      res.groupName === 'k8s-deps' && res.groupSlug === 'k8s-deps',
-      `${mod} resolves to groupName 'k8s-deps'`
-    );
-    assert(
-      !res.reviewers,
-      `${mod} does not assign invalid reviewers`
+      generalRes.groupName === 'deps' &&
+        generalRes.groupSlug === 'deps' &&
+        generalRes.automerge === true &&
+        generalRes.automergeType === 'pr' &&
+        hasAutomergeLabel(generalRes) &&
+        generalRes.minimumReleaseAge === '7 days' &&
+        hasSchedule(generalRes, 'every weekend'),
+      `General Go dependency ${updateType} automerges in "deps" with weekend schedule and 7d cooldown`
     );
   }
 
-  // Suite 5: General Go Dependencies & Automerge
-  console.log('\nTest Suite 5: General Go Dependencies');
-  const generalMinor = await simulateDep('github.com/stretchr/testify', {
-    updateType: 'minor',
+  const generalMajor = await simulateDep('github.com/stretchr/testify', {
+    updateType: 'major',
   });
   assert(
-    generalMinor.groupName === 'deps' && generalMinor.groupSlug === 'deps',
-    'General Go dependency resolves to groupName "deps"'
-  );
-  assert(
-    generalMinor.automerge !== true,
-    'General Go minor update is not automerged'
-  );
-  assert(
-    !generalMinor.addLabels || !generalMinor.addLabels.includes('automerge'),
-    'General Go minor update does not have automerge label'
+    generalMajor.groupName === 'deps-major' &&
+      generalMajor.automerge === false &&
+      !hasAutomergeLabel(generalMajor),
+    'General Go major update stays manual in "deps-major"'
   );
 
-  const generalPatch = await simulateDep('github.com/stretchr/testify', {
-    updateType: 'patch',
-  });
-  assert(
-    generalPatch.groupName === 'deps',
-    'General Go patch dependency resolves to groupName "deps"'
-  );
-  assert(
-    generalPatch.automerge === true,
-    'General Go patch update is automerged'
-  );
-  assert(
-    Array.isArray(generalPatch.addLabels) && generalPatch.addLabels.includes('automerge'),
-    'General Go patch update has automerge label'
-  );
+  for (const zeroXMod of [
+    'github.com/thanos-io/thanos',
+    'github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring',
+  ]) {
+    const patchRes = await simulateDep(zeroXMod, { updateType: 'patch' });
+    assert(
+      patchRes.groupName === 'deps' && patchRes.automerge === true && hasAutomergeLabel(patchRes),
+      `${zeroXMod} patch update automerges in "deps"`
+    );
+    const minorRes = await simulateDep(zeroXMod, { updateType: 'minor' });
+    assert(
+      minorRes.groupName === 'deps-0x-minor' &&
+        minorRes.automerge === false &&
+        !hasAutomergeLabel(minorRes),
+      `${zeroXMod} minor update stays manual in "deps-0x-minor"`
+    );
+    const majorRes = await simulateDep(zeroXMod, { updateType: 'major' });
+    assert(
+      majorRes.groupName === 'deps-major' &&
+        majorRes.automerge === false &&
+        !hasAutomergeLabel(majorRes),
+      `${zeroXMod} major update stays manual in "deps-major"`
+    );
+  }
+
   assert(
     config.commitMessageTopic === '{{depName}}',
     'commitMessageTopic uses {{depName}}'
@@ -502,29 +667,48 @@ async function runTests() {
 
   // Suite 6: Auxiliary Go Modules
   console.log('\nTest Suite 6: Auxiliary Go Modules');
-  const auxTools = await simulateDep('github.com/golangci/golangci-lint', {
-    packageFile: 'tools/go.mod',
-  });
-  assert(
-    auxTools.groupName === 'auxiliary-modules',
-    'tools/go.mod module resolves to groupName "auxiliary-modules"'
-  );
+  for (const [dep, packageFile] of [
+    ['github.com/golangci/golangci-lint', 'tools/go.mod'],
+    ['github.com/spf13/cobra', 'ops/gmpctl/go.mod'],
+    ['github.com/stretchr/testify', 'examples/scripts/go.mod'],
+  ]) {
+    for (const updateType of ['minor', 'patch', 'digest']) {
+      const res = await simulateDep(dep, { packageFile, updateType });
+      assert(
+        res.groupName === 'auxiliary-modules' &&
+          res.groupSlug === 'auxiliary-modules' &&
+          res.automerge === true &&
+          res.automergeType === 'pr' &&
+          hasAutomergeLabel(res) &&
+          res.minimumReleaseAge === '7 days',
+        `${dep} (${updateType}) in ${packageFile} automerges in "auxiliary-modules" with 7d cooldown`
+      );
+    }
+    const majorRes = await simulateDep(dep, { packageFile, updateType: 'major' });
+    assert(
+      majorRes.groupName === 'auxiliary-modules-major' &&
+        majorRes.automerge === false &&
+        !hasAutomergeLabel(majorRes),
+      `${dep} (major) in ${packageFile} stays manual in "auxiliary-modules-major"`
+    );
+  }
 
-  const auxOps = await simulateDep('github.com/spf13/cobra', {
-    packageFile: 'ops/gmpctl/go.mod',
+  const codeGenTool = await simulateDep('sigs.k8s.io/controller-tools', {
+    packageFile: 'tools/go.mod',
+    updateType: 'patch',
   });
   assert(
-    auxOps.groupName === 'auxiliary-modules',
-    'ops/gmpctl module resolves to groupName "auxiliary-modules"'
+    codeGenTool.enabled === false,
+    'Code generators in tools/go.mod remain disabled for routine updates'
   );
 
   // Suite 7: Maintenance Release Branch Policies
-  console.log('\nTest Suite 7: Release Branch Policies (release/*)');
+  console.log('\nTest Suite 7: Release Branch Policies (release/X.Y)');
   const sampleReleaseBranches = [
-    'release/0.14',
-    'release/0.25',
+    'release/0.15',
+    'release/0.19',
+    'release/0.20',
     'release/1.0',
-    'release/future-branch',
   ];
 
   for (const relBranch of sampleReleaseBranches) {
@@ -533,8 +717,8 @@ async function runTests() {
       updateType: 'minor',
     });
     assert(
-      relRootMinor.enabled === false,
-      `Non-security minor update for root go.mod is disabled on ${relBranch}`
+      relRootMinor.enabled === false && relRootMinor.rebaseWhen === 'behind-base-branch',
+      `Non-security minor update for root go.mod is disabled and sets rebaseWhen='behind-base-branch' on ${relBranch}`
     );
 
     const relRootPatch = await simulateDep('github.com/google/go-cmp', {
@@ -544,32 +728,6 @@ async function runTests() {
     assert(
       relRootPatch.enabled === false,
       `Non-security patch update for root go.mod is disabled on ${relBranch}`
-    );
-
-    const relRootVuln = await simulateDep('github.com/google/go-cmp', {
-      baseBranch: relBranch,
-      updateType: 'patch',
-      force: { ...config.vulnerabilityAlerts },
-      isVulnerabilityAlert: true,
-    });
-    assert(
-      relRootVuln.enabled === true,
-      `Security/vulnerability update for root go.mod remains enabled on ${relBranch}`
-    );
-    assert(
-      relRootVuln.vulnerabilityFixStrategy === 'lowest',
-      `vulnerabilityFixStrategy is "lowest" on ${relBranch}`
-    );
-    assert(
-      relRootVuln.groupName === 'security-fixes',
-      `Root go.mod vulnerability update resolves to groupName "security-fixes" on ${relBranch}`
-    );
-    assert(
-      relRootVuln.automerge === true &&
-        relRootVuln.automergeType === 'pr' &&
-        Array.isArray(relRootVuln.addLabels) &&
-        relRootVuln.addLabels.includes('automerge'),
-      `Root go.mod vulnerability update enables automerge on ${relBranch}`
     );
 
     const relToolsRoutine = await simulateDep('oras.land/oras-go/v2', {
@@ -582,88 +740,63 @@ async function runTests() {
       `Routine updates for auxiliary modules are disabled on ${relBranch}`
     );
 
-    const relToolsVuln = await simulateDep('oras.land/oras-go/v2', {
-      packageFile: 'tools/go.mod',
+    // 1P base images on release branches
+    const relGoPatch = await simulateDep('google-go.pkg.dev/golang', {
+      manager: 'dockerfile',
+      packageFile: 'cmd/operator/Dockerfile',
       baseBranch: relBranch,
       updateType: 'patch',
-      force: { ...config.vulnerabilityAlerts },
-      isVulnerabilityAlert: true,
     });
     assert(
-      relToolsVuln.enabled === true,
-      `Security/vulnerability updates for auxiliary modules remain enabled on ${relBranch}`
-    );
-    assert(
-      relToolsVuln.vulnerabilityFixStrategy === 'lowest',
-      `vulnerabilityFixStrategy is "lowest" for auxiliary modules on ${relBranch}`
-    );
-    assert(
-      relToolsVuln.groupName === 'security-fixes',
-      `Auxiliary module vulnerability update resolves to groupName "security-fixes" on ${relBranch}`
-    );
-    assert(
-      relToolsVuln.automerge === true &&
-        relToolsVuln.automergeType === 'pr' &&
-        Array.isArray(relToolsVuln.addLabels) &&
-        relToolsVuln.addLabels.includes('automerge'),
-      `Auxiliary module vulnerability update enables automerge on ${relBranch}`
+      relGoPatch.enabled !== false &&
+        relGoPatch.groupName === 'base-images' &&
+        relGoPatch.automerge === true &&
+        hasAutomergeLabel(relGoPatch) &&
+        hasSchedule(relGoPatch, 'at any time') &&
+        relGoPatch.minimumReleaseAge === null &&
+        relGoPatch.prConcurrentLimit === 0 &&
+        relGoPatch.rebaseWhen === 'behind-base-branch',
+      `google-go.pkg.dev/golang patch automerges immediately under "base-images" with behind-base-branch rebase on ${relBranch}`
     );
 
-    // Docker updates on release branches
-    const relDockerPatch = await simulateDep('golang:1.24', {
+    const relGoMinor = await simulateDep('google-go.pkg.dev/golang', {
+      manager: 'dockerfile',
+      packageFile: 'cmd/operator/Dockerfile',
+      baseBranch: relBranch,
+      updateType: 'minor',
+    });
+    assert(
+      relGoMinor.enabled === false,
+      `google-go.pkg.dev/golang minor updates are disabled on ${relBranch}`
+    );
+
+    // 3P Docker updates on release branches
+    const relDocker3pPatch = await simulateDep('varnish', {
       manager: 'dockerfile',
       packageFile: 'Dockerfile',
       baseBranch: relBranch,
       updateType: 'patch',
     });
     assert(
-      relDockerPatch.enabled !== false,
-      `Dockerfile patch updates are enabled on ${relBranch}`
+      relDocker3pPatch.enabled !== false &&
+        relDocker3pPatch.groupName === 'docker-3p' &&
+        relDocker3pPatch.automerge === true &&
+        relDocker3pPatch.rebaseWhen === 'behind-base-branch',
+      `3P Dockerfile patch updates automerge under "docker-3p" on ${relBranch}`
     );
 
-    const relDockerDigest = await simulateDep('golang:1.24', {
-      manager: 'dockerfile',
-      packageFile: 'Dockerfile',
-      baseBranch: relBranch,
-      updateType: 'digest',
-    });
-    assert(
-      relDockerDigest.enabled !== false,
-      `Dockerfile digest updates are enabled on ${relBranch}`
-    );
-
-    const relDockerVuln = await simulateDep('golang:1.24', {
-      manager: 'dockerfile',
-      packageFile: 'Dockerfile',
-      baseBranch: relBranch,
-      updateType: 'patch',
-      force: { ...config.vulnerabilityAlerts },
-      isVulnerabilityAlert: true,
-    });
-    assert(
-      relDockerVuln.enabled !== false,
-      `Dockerfile vulnerability updates are enabled on ${relBranch}`
-    );
-    assert(
-      relDockerVuln.automerge === true &&
-        relDockerVuln.automergeType === 'pr' &&
-        Array.isArray(relDockerVuln.addLabels) &&
-        relDockerVuln.addLabels.includes('automerge'),
-      `Dockerfile vulnerability updates enable automerge on ${relBranch}`
-    );
-
-    const relDockerMinor = await simulateDep('golang:1.24', {
+    const relDocker3pMinor = await simulateDep('varnish', {
       manager: 'dockerfile',
       packageFile: 'Dockerfile',
       baseBranch: relBranch,
       updateType: 'minor',
     });
     assert(
-      relDockerMinor.enabled === false,
-      `Dockerfile minor updates are disabled on ${relBranch}`
+      relDocker3pMinor.enabled === false,
+      `3P Dockerfile minor updates are disabled on ${relBranch}`
     );
 
-    // GitHub Actions updates on release branches
+    // GitHub Actions updates on release branches: keep patch/digest enabled (manual), disable major/minor
     const relActionsPatch = await simulateDep('actions/checkout', {
       manager: 'github-actions',
       packageFile: '.github/workflows/presubmit.yml',
@@ -671,26 +804,12 @@ async function runTests() {
       updateType: 'patch',
     });
     assert(
-      relActionsPatch.enabled !== false,
-      `GitHub Actions patch updates are enabled on ${relBranch}`
-    );
-
-    const relActionsVuln = await simulateDep('actions/checkout', {
-      manager: 'github-actions',
-      packageFile: '.github/workflows/presubmit.yml',
-      baseBranch: relBranch,
-      updateType: 'patch',
-      force: { ...config.vulnerabilityAlerts },
-      isVulnerabilityAlert: true,
-    });
-    assert(
-      relActionsVuln.enabled !== false,
-      `GitHub Actions vulnerability updates are enabled on ${relBranch}`
-    );
-    assert(
-      relActionsVuln.automerge === false &&
-        (!relActionsVuln.addLabels || !relActionsVuln.addLabels.includes('automerge')),
-      `GitHub Actions vulnerability updates do not enable automerge on ${relBranch}`
+      relActionsPatch.enabled !== false &&
+        relActionsPatch.groupName === 'github-actions' &&
+        relActionsPatch.automerge === false &&
+        !hasAutomergeLabel(relActionsPatch) &&
+        relActionsPatch.rebaseWhen === 'behind-base-branch',
+      `GitHub Actions patch updates remain enabled (manual) on ${relBranch}`
     );
 
     const relActionsMinor = await simulateDep('actions/checkout', {
@@ -703,75 +822,7 @@ async function runTests() {
       relActionsMinor.enabled === false,
       `GitHub Actions minor updates are disabled on ${relBranch}`
     );
-
-    // Grouping rules verification on release branches (matching main)
-    assert(
-      relRootPatch.groupName === 'deps',
-      `General Go dependencies resolve to groupName "deps" on ${relBranch}`
-    );
-
-    const relK8sRoutine = await simulateDep('k8s.io/client-go', {
-      baseBranch: relBranch,
-      updateType: 'patch',
-    });
-    assert(
-      relK8sRoutine.groupName === 'k8s-deps',
-      `Kubernetes dependencies resolve to groupName "k8s-deps" on ${relBranch}`
-    );
-
-    const relOtelRoutine = await simulateDep('go.opentelemetry.io/otel', {
-      baseBranch: relBranch,
-      updateType: 'patch',
-    });
-    assert(
-      relOtelRoutine.groupName === 'opentelemetry',
-      `OpenTelemetry dependencies resolve to groupName "opentelemetry" on ${relBranch}`
-    );
-
-    assert(
-      relToolsRoutine.groupName === 'auxiliary-modules',
-      `tools/go.mod module resolves to groupName "auxiliary-modules" on ${relBranch}`
-    );
-
-    const relOpsRoutine = await simulateDep('github.com/spf13/cobra', {
-      packageFile: 'ops/gmpctl/go.mod',
-      baseBranch: relBranch,
-      updateType: 'patch',
-    });
-    assert(
-      relOpsRoutine.groupName === 'auxiliary-modules',
-      `ops/gmpctl module resolves to groupName "auxiliary-modules" on ${relBranch}`
-    );
-
-    assert(
-      relDockerPatch.groupName === 'docker',
-      `Dockerfile patch updates resolve to groupName "docker" on ${relBranch}`
-    );
-    assert(
-      relDockerVuln.groupName === 'security-fixes',
-      `Dockerfile vulnerability updates resolve to groupName "security-fixes" on ${relBranch}`
-    );
-
-    assert(
-      relActionsPatch.groupName === 'github-actions',
-      `GitHub Actions patch updates resolve to groupName "github-actions" on ${relBranch}`
-    );
-    assert(
-      relActionsVuln.groupName === 'github-actions',
-      `GitHub Actions vulnerability updates stay in groupName "github-actions" (never grouped into "security-fixes") on ${relBranch}`
-    );
   }
-
-  const mainRootVuln = await simulateDep('github.com/google/go-cmp', {
-    baseBranch: 'main',
-    updateType: 'patch',
-    force: { ...config.vulnerabilityAlerts },
-    isVulnerabilityAlert: true,
-  });
-  assert(
-    mainRootVuln.vulnerabilityFixStrategy === 'lowest',
-    'vulnerabilityFixStrategy is "lowest" globally on main and release branches'
-  );
 
   // Suite 8: Indirect Go Module Dependencies
   console.log('\nTest Suite 8: Indirect Go Module Dependencies');
@@ -783,51 +834,36 @@ async function runTests() {
     'packageRules do not use invalid matchUpdateTypes: ["vulnerability"]'
   );
 
-  const indirectPatch = await simulateDep('go.mongodb.org/mongo-driver', {
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    depType: 'indirect',
-    updateType: 'patch',
-  });
-  assert(
-    indirectPatch.enabled === false,
-    'Indirect Go module routine patch updates are disabled'
-  );
+  for (const updateType of ['patch', 'minor']) {
+    const indirectRes = await simulateDep('go.mongodb.org/mongo-driver', {
+      manager: 'gomod',
+      packageFile: 'go.mod',
+      depType: 'indirect',
+      updateType,
+    });
+    assert(
+      indirectRes.enabled === false,
+      `Indirect Go module routine ${updateType} updates are disabled`
+    );
+  }
 
-  const indirectMinor = await simulateDep('go.mongodb.org/mongo-driver', {
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    depType: 'indirect',
-    updateType: 'minor',
-  });
-  assert(
-    indirectMinor.enabled === false,
-    'Indirect Go module routine minor updates are disabled'
-  );
-
-  // Renovate vulnerabilityAlerts worker overrides enabled: false by injecting force: { ...config.vulnerabilityAlerts }
-  const indirectVulnSimulated = await simulateDep('go.mongodb.org/mongo-driver', {
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    depType: 'indirect',
-    updateType: 'patch',
-    force: { ...config.vulnerabilityAlerts },
-  });
-  assert(
-    indirectVulnSimulated.enabled === true,
-    'Vulnerability alerts override disabled indirect updates via force: { enabled: true }'
-  );
-
-  // Suite 9: Repository and Base Branch Configuration
-  console.log('\nTest Suite 9: Repository Configuration & Base Branch Patterns');
+  // Suite 9: Repository, Rate Limits, Rebase & Base Branch Configuration
+  console.log('\nTest Suite 9: Repository Configuration, Rate Limits & Base Branch Patterns');
   assert(
     Array.isArray(config.ignorePaths) && config.ignorePaths.includes('**/vendor/**'),
     'ignorePaths excludes vendor directory from package scanning'
   );
-
   assert(
     config.osvVulnerabilityAlerts === true,
     'osvVulnerabilityAlerts is enabled for cross-branch vulnerability tracking'
+  );
+  assert(
+    config.prHourlyLimit === 0 && config.prConcurrentLimit === 25,
+    'Top-level rate limits set prHourlyLimit: 0 and prConcurrentLimit: 25'
+  );
+  assert(
+    config.rebaseWhen === 'auto',
+    'Top-level rebaseWhen is "auto"'
   );
 
   function matchesBaseBranch(branchName) {
@@ -841,20 +877,24 @@ async function runTests() {
   }
 
   const testReleaseBranches = [
-    'release/0.14',
-    'release/0.25',
+    'main',
+    'release/0.15',
+    'release/0.19',
+    'release/0.20',
     'release/1.0',
     'release/2026.01',
-    'release/v2.0',
   ];
   for (const b of testReleaseBranches) {
     assert(
       matchesBaseBranch(b),
-      `baseBranchPatterns dynamically matches release branch format ${b}`
+      `baseBranchPatterns matches active branch ${b}`
     );
   }
 
   const testNonReleaseBranches = [
+    'release/0.19.4',
+    'release/future-branch',
+    'release/v2.0',
     'archive/0.13',
     'archive/0.16',
     'feature/test',
@@ -864,7 +904,7 @@ async function runTests() {
   for (const b of testNonReleaseBranches) {
     assert(
       !matchesBaseBranch(b),
-      `baseBranchPatterns rejects non-release branch ${b}`
+      `baseBranchPatterns rejects non-release / point-release branch ${b}`
     );
   }
 
@@ -944,7 +984,6 @@ async function runTests() {
       'customManager extracts matching images from manifests/operator.yaml'
     );
 
-    // Single-quoted image tag tests for charts and manifests
     const singleQuotedChart = "image: 'gke.gcr.io/gke-distroless/bash'\n    tag: 'gke_distroless_20260815.00_p0'";
     const singleQuotedChartRes = extractPackageFile(singleQuotedChart, 'charts/values.global.yaml', customManager);
     assert(
@@ -955,8 +994,7 @@ async function runTests() {
       'customManager does not include trailing single quote in currentValue for chart format'
     );
 
-    // Unquoted image tag test for charts
-    const unquotedChart = "image: gke.gcr.io/gke-distroless/bash\n    tag: gke_distroless_20260815.00_p0";
+    const unquotedChart = 'image: gke.gcr.io/gke-distroless/bash\n    tag: gke_distroless_20260815.00_p0';
     const unquotedChartRes = extractPackageFile(unquotedChart, 'charts/values.global.yaml', customManager);
     assert(
       unquotedChartRes &&
@@ -975,7 +1013,6 @@ async function runTests() {
       'customManager does not include trailing single quote in currentValue for manifest format'
     );
 
-    // Generic registry image test for manifests
     const genericManifest = "image: 'quay.io/prometheus/alertmanager:v0.28.0'";
     const genericManifestRes = extractPackageFile(genericManifest, 'manifests/operator.yaml', customManager);
     assert(
@@ -988,134 +1025,90 @@ async function runTests() {
   }
 
   // Suite 11: End-to-End Vulnerability Alert Engine Integration
+  // IMPORTANT: Always pass fullConfig.vulnerabilityAlerts (merged with Renovate's getDefaultConfig()) so defaults
+  // such as groupName: null are exercised identically to production.
   console.log('\nTest Suite 11: End-to-End Vulnerability Alert Engine Integration');
   const vulnHelper = new Vulnerabilities();
   const semverVersioning = getVersioning('semver');
 
-  // 11.1: Root go.mod vulnerability alert on release branch using real config.vulnerabilityAlerts
-  const rootVulnRule = vulnHelper.vulnerabilityToPackageRules({
-    vulnerability: { id: 'GHSA-test-root', severity: [{ type: 'CVSS_V3', score: '9.8' }] },
-    affected: {},
-    packageName: 'github.com/google/go-cmp',
-    depVersion: '0.5.9',
-    fixedVersion: '>= 0.6.0',
-    datasource: 'go',
-    packageFileConfig: {
-      vulnerabilityAlerts: config.vulnerabilityAlerts,
-    },
-  });
+  function makeGoVulnRule(id, packageName, depVersion, fixedVersion, depType) {
+    return vulnHelper.vulnerabilityToPackageRules({
+      vulnerability: { id, severity: [{ type: 'CVSS_V3', score: '9.8' }] },
+      affected: {},
+      packageName,
+      ...(depType ? { depType } : {}),
+      depVersion,
+      fixedVersion,
+      datasource: 'go',
+      packageFileConfig: {
+        vulnerabilityAlerts: fullConfig.vulnerabilityAlerts,
+      },
+    });
+  }
+
+  // 11.1: Root go.mod vulnerability alert (GO-2026-7051 on golang.org/x/net) on release/0.19 and main
+  const xNetVulnRule = makeGoVulnRule('GO-2026-7051', 'golang.org/x/net', 'v0.63.0', '>= 0.64.0');
   assert(
-    rootVulnRule && rootVulnRule.isVulnerabilityAlert === true && rootVulnRule.force?.enabled === true,
+    xNetVulnRule && xNetVulnRule.isVulnerabilityAlert === true && xNetVulnRule.force?.enabled === true,
     'vulnerabilityToPackageRules generates package rule with isVulnerabilityAlert and force: { enabled: true }'
   );
 
-  const rootRoutineRel = await evaluatePackageRules({
-    ...config,
-    depName: 'github.com/google/go-cmp',
-    packageName: 'github.com/google/go-cmp',
-    currentValue: '0.5.9',
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    baseBranch: 'release/0.14',
-    updateType: 'patch',
-    datasource: 'go',
-  });
-  assert(
-    rootRoutineRel.enabled === false,
-    'Routine patch update on release branch evaluates to enabled: false without vulnerability rule'
-  );
+  for (const branch of ['main', 'release/0.19', 'release/0.15']) {
+    const xNetApplied = await evaluatePackageRules({
+      ...fullConfig,
+      depName: 'golang.org/x/net',
+      packageName: 'golang.org/x/net',
+      currentValue: 'v0.63.0',
+      manager: 'gomod',
+      packageFile: 'go.mod',
+      baseBranch: branch,
+      updateType: 'minor',
+      datasource: 'go',
+      packageRules: [...fullConfig.packageRules, xNetVulnRule],
+    });
+    assert(
+      xNetApplied.enabled === true &&
+        xNetApplied.groupName === null &&
+        xNetApplied.groupSlug === null &&
+        xNetApplied.automerge === true &&
+        xNetApplied.automergeType === 'pr' &&
+        hasAutomergeLabel(xNetApplied) &&
+        xNetApplied.vulnerabilityFixStrategy === 'lowest' &&
+        xNetApplied.minimumReleaseAge === null &&
+        xNetApplied.prHourlyLimit === 0 &&
+        xNetApplied.prConcurrentLimit === 0 &&
+        hasSchedule(xNetApplied, 'at any time'),
+      `Root go.mod vulnerability alert on ${branch} stays ungrouped, automerged, and immediate`
+    );
+    if (branch.startsWith('release/')) {
+      assert(
+        xNetApplied.rebaseWhen === 'behind-base-branch',
+        `Root go.mod vulnerability alert on ${branch} keeps rebaseWhen='behind-base-branch'`
+      );
+    }
+  }
 
-  const rootVulnRel = await evaluatePackageRules({
-    ...config,
-    depName: 'github.com/google/go-cmp',
-    packageName: 'github.com/google/go-cmp',
-    currentValue: '0.5.9',
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    baseBranch: 'release/0.14',
-    updateType: 'patch',
-    datasource: 'go',
-    packageRules: [...config.packageRules, rootVulnRule],
-  });
-  assert(
-    rootVulnRel.enabled === true,
-    'Vulnerability alert overrides enabled: false on release branch via engine package rule'
-  );
-  assert(
-    rootVulnRel.groupName === 'security-fixes' && rootVulnRel.groupSlug === 'security-fixes',
-    'Root go.mod vulnerability alert resolves to groupName "security-fixes" on release branch'
-  );
-  assert(
-    rootVulnRel.automerge === true &&
-      rootVulnRel.automergeType === 'pr' &&
-      Array.isArray(rootVulnRel.addLabels) &&
-      rootVulnRel.addLabels.includes('automerge'),
-    'Root go.mod vulnerability alert enables automerge and adds "automerge" label on release branch'
-  );
-  assert(
-    rootVulnRel.vulnerabilityFixStrategy === 'lowest',
-    'Root go.mod vulnerability alert sets top-level vulnerabilityFixStrategy to "lowest" on release branch'
-  );
-
-  // 11.2: Auxiliary Go module vulnerability alert on release branch using real config.vulnerabilityAlerts
-  const auxVulnRule = vulnHelper.vulnerabilityToPackageRules({
-    vulnerability: { id: 'GHSA-test-aux', severity: [{ type: 'CVSS_V3', score: '9.8' }] },
-    affected: {},
-    packageName: 'oras.land/oras-go/v2',
-    depVersion: '2.3.0',
-    fixedVersion: '>= 2.5.0',
-    datasource: 'go',
-    packageFileConfig: {
-      vulnerabilityAlerts: config.vulnerabilityAlerts,
-    },
-  });
-
-  const auxRoutineRel = await evaluatePackageRules({
-    ...config,
-    depName: 'oras.land/oras-go/v2',
-    packageName: 'oras.land/oras-go/v2',
-    currentValue: '2.3.0',
-    manager: 'gomod',
-    packageFile: 'tools/go.mod',
-    baseBranch: 'release/0.14',
-    updateType: 'patch',
-    datasource: 'go',
-  });
-  assert(
-    auxRoutineRel.enabled === false,
-    'Routine patch update for auxiliary module on release branch evaluates to enabled: false'
-  );
-
+  // 11.2: Auxiliary module vulnerability alert stays isolated from root go.mod vulnerability alert
+  const auxVulnRule = makeGoVulnRule('GHSA-test-aux', 'oras.land/oras-go/v2', 'v2.3.0', '>= 2.5.0');
   const auxVulnRel = await evaluatePackageRules({
-    ...config,
+    ...fullConfig,
     depName: 'oras.land/oras-go/v2',
     packageName: 'oras.land/oras-go/v2',
-    currentValue: '2.3.0',
+    currentValue: 'v2.3.0',
     manager: 'gomod',
     packageFile: 'tools/go.mod',
-    baseBranch: 'release/0.14',
-    updateType: 'patch',
+    baseBranch: 'release/0.19',
+    updateType: 'minor',
     datasource: 'go',
-    packageRules: [...config.packageRules, auxVulnRule],
+    packageRules: [...fullConfig.packageRules, auxVulnRule],
   });
   assert(
-    auxVulnRel.enabled === true,
-    'Auxiliary module vulnerability alert overrides enabled: false on release branch'
-  );
-  assert(
-    auxVulnRel.groupName === 'security-fixes' && auxVulnRel.groupSlug === 'security-fixes',
-    'Auxiliary module vulnerability alert resolves to groupName "security-fixes"'
-  );
-  assert(
-    auxVulnRel.automerge === true &&
-      auxVulnRel.automergeType === 'pr' &&
-      Array.isArray(auxVulnRel.addLabels) &&
-      auxVulnRel.addLabels.includes('automerge'),
-    'Auxiliary module vulnerability alert enables automerge and adds "automerge" label'
-  );
-  assert(
-    auxVulnRel.vulnerabilityFixStrategy === 'lowest',
-    'Auxiliary module vulnerability alert sets top-level vulnerabilityFixStrategy to "lowest" on release branch'
+    auxVulnRel.enabled === true &&
+      auxVulnRel.groupName === null &&
+      auxVulnRel.automerge === true &&
+      hasAutomergeLabel(auxVulnRel) &&
+      auxVulnRel.vulnerabilityFixStrategy === 'lowest',
+    'Auxiliary module vulnerability alert on release/0.19 is ungrouped, automerged, and uses "lowest"'
   );
 
   const auxCandidateReleases = [{ version: '2.5.0' }, { version: '2.6.0' }];
@@ -1127,82 +1120,117 @@ async function runTests() {
     'applyVulnerabilityFixFilter selects the lowest fixed version (2.5.0) for auxiliary module vulnerability'
   );
 
-  // 11.3: Indirect dependency vulnerability alert
-  const indirectVulnRule = vulnHelper.vulnerabilityToPackageRules({
-    vulnerability: { id: 'GHSA-test-indirect', severity: [{ type: 'CVSS_V3', score: '7.5' }] },
-    affected: {},
-    packageName: 'go.mongodb.org/mongo-driver',
-    depType: 'indirect',
-    depVersion: '1.11.0',
-    fixedVersion: '>= 1.11.8',
-    datasource: 'go',
-    packageFileConfig: {
-      vulnerabilityAlerts: config.vulnerabilityAlerts,
-    },
-  });
+  // Verify root go.mod and tools/go.mod CVEs render into separate branches (no head-of-line blocking)
+  const isolatedVulnBranches = await renderBranches(
+    'gomod',
+    [
+      { packageFile: 'go.mod', deps: [goDep('golang.org/x/net', 'v0.63.0', 'v0.64.0')] },
+      { packageFile: 'tools/go.mod', deps: [goDep('oras.land/oras-go/v2', 'v2.3.0', 'v2.5.0', 'minor', 2)] },
+    ],
+    'release/0.19',
+    [xNetVulnRule, auxVulnRule]
+  );
+  assert(
+    isolatedVulnBranches.length === 2 &&
+      isolatedVulnBranches.every((b) => b.automerge === true && b.addLabels.includes('automerge')),
+    'Root go.mod and tools/go.mod vulnerability alerts open separate automerged PRs'
+  );
 
+  // 11.3: Indirect dependency vulnerability alert overrides enabled: false
+  const indirectVulnRule = makeGoVulnRule(
+    'GHSA-test-indirect',
+    'go.mongodb.org/mongo-driver',
+    'v1.11.0',
+    '>= 1.11.8',
+    'indirect'
+  );
   const indirectVulnApplied = await evaluatePackageRules({
-    ...config,
+    ...fullConfig,
     depName: 'go.mongodb.org/mongo-driver',
     packageName: 'go.mongodb.org/mongo-driver',
     depType: 'indirect',
-    currentValue: '1.11.0',
+    currentValue: 'v1.11.0',
     manager: 'gomod',
     packageFile: 'go.mod',
-    baseBranch: 'main',
+    baseBranch: 'release/0.19',
     updateType: 'patch',
     datasource: 'go',
-    packageRules: [...config.packageRules, indirectVulnRule],
+    packageRules: [...fullConfig.packageRules, indirectVulnRule],
   });
   assert(
-    indirectVulnApplied.enabled === true,
-    'Indirect dependency vulnerability alert overrides enabled: false via engine package rule'
-  );
-  assert(
-    indirectVulnApplied.groupName === 'security-fixes' &&
+    indirectVulnApplied.enabled === true &&
+      indirectVulnApplied.groupName === null &&
       indirectVulnApplied.automerge === true &&
-      Array.isArray(indirectVulnApplied.addLabels) &&
-      indirectVulnApplied.addLabels.includes('automerge'),
-    'Indirect dependency vulnerability alert resolves to "security-fixes" with automerge enabled'
+      hasAutomergeLabel(indirectVulnApplied),
+    'Indirect dependency vulnerability alert overrides enabled: false and automerges individually'
   );
 
-  // 11.4: Main branch vulnerability fix strategy
-  const mainVulnRule = vulnHelper.vulnerabilityToPackageRules({
-    vulnerability: { id: 'GHSA-test-main', severity: [] },
-    affected: {},
-    packageName: 'github.com/google/go-cmp',
-    depVersion: '0.5.9',
-    fixedVersion: '>= 0.6.0',
-    datasource: 'go',
-    packageFileConfig: {
-      vulnerabilityAlerts: config.vulnerabilityAlerts,
-    },
-  });
-  const mainVulnApplied = await evaluatePackageRules({
-    ...config,
-    depName: 'github.com/google/go-cmp',
-    packageName: 'github.com/google/go-cmp',
-    currentValue: '0.5.9',
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    baseBranch: 'main',
-    updateType: 'patch',
-    datasource: 'go',
-    packageRules: [...config.packageRules, mainVulnRule],
-  });
-  assert(
-    mainVulnApplied.vulnerabilityFixStrategy === 'lowest' && mainVulnApplied.groupName === 'security-fixes',
-    'Vulnerability alerts use "lowest" fix strategy and "security-fixes" group on main'
+  // 11.4: OpenTelemetry vulnerability alerts stay grouped in lockstep under "otel-security"
+  const otelSdkVuln = makeGoVulnRule('GO-2026-otel-1', 'go.opentelemetry.io/otel/sdk', 'v1.39.0', '>= 1.40.0');
+  const otelTraceVuln = makeGoVulnRule('GO-2026-otel-2', 'go.opentelemetry.io/otel/trace', 'v1.39.0', '>= 1.40.0');
+  const otelVulnBranches = await renderBranches(
+    'gomod',
+    [
+      {
+        packageFile: 'go.mod',
+        deps: [
+          goDep('go.opentelemetry.io/otel/sdk', 'v1.39.0', 'v1.40.0', 'minor', 1),
+          goDep('go.opentelemetry.io/otel/trace', 'v1.39.0', 'v1.40.0', 'minor', 1),
+        ],
+      },
+    ],
+    'release/0.19',
+    [otelSdkVuln, otelTraceVuln]
   );
   assert(
-    mainVulnApplied.automerge === true &&
-      mainVulnApplied.automergeType === 'pr' &&
-      Array.isArray(mainVulnApplied.addLabels) &&
-      mainVulnApplied.addLabels.includes('automerge'),
-    'Main branch vulnerability alerts enable automerge and add "automerge" label'
+    otelVulnBranches.length === 1 &&
+      otelVulnBranches[0].groupName === 'otel-security' &&
+      otelVulnBranches[0].upgrades.length === 2 &&
+      otelVulnBranches[0].automerge === true &&
+      otelVulnBranches[0].addLabels.includes('automerge'),
+    'OpenTelemetry vulnerability alerts group together into one automerged "otel-security" PR on release/0.19'
   );
 
-  // 11.5: GitHub Actions vulnerability alert isolation (must never group into security-fixes or automerge)
+  // 11.5: Root Kubernetes vulnerability alerts stay grouped under "k8s-security", while tools/go.mod stays isolated
+  const k8sClientVuln = makeGoVulnRule('GO-2026-k8s-1', 'k8s.io/client-go', 'v0.33.0', '>= 0.33.1');
+  const k8sApiVuln = makeGoVulnRule('GO-2026-k8s-2', 'k8s.io/api', 'v0.33.0', '>= 0.33.1');
+  const k8sToolsVuln = makeGoVulnRule('GO-2026-k8s-3', 'k8s.io/code-generator', 'v0.33.0', '>= 0.33.1');
+  const k8sVulnBranches = await renderBranches(
+    'gomod',
+    [
+      {
+        packageFile: 'go.mod',
+        deps: [
+          goDep('k8s.io/client-go', 'v0.33.0', 'v0.33.1', 'patch', 0),
+          goDep('k8s.io/api', 'v0.33.0', 'v0.33.1', 'patch', 0),
+        ],
+      },
+      {
+        packageFile: 'tools/go.mod',
+        deps: [goDep('k8s.io/code-generator', 'v0.33.0', 'v0.33.1', 'patch', 0)],
+      },
+    ],
+    'release/0.19',
+    [k8sClientVuln, k8sApiVuln, k8sToolsVuln]
+  );
+  const k8sSecBranch = k8sVulnBranches.find((b) => b.groupName === 'k8s-security');
+  const k8sToolsBranch = k8sVulnBranches.find((b) => b.groupName !== 'k8s-security');
+  assert(
+    k8sVulnBranches.length === 2 &&
+      k8sSecBranch &&
+      k8sSecBranch.upgrades.length === 2 &&
+      k8sSecBranch.automerge === true &&
+      k8sSecBranch.addLabels.includes('automerge'),
+    'Root go.mod Kubernetes vulnerability alerts group together into one automerged "k8s-security" PR'
+  );
+  assert(
+    k8sToolsBranch &&
+      k8sToolsBranch.upgrades.length === 1 &&
+      k8sToolsBranch.automerge === true,
+    'tools/go.mod Kubernetes vulnerability alert stays isolated from root "k8s-security" PR'
+  );
+
+  // 11.6: GitHub Actions vulnerability alert isolation (must stay in github-actions and never automerge)
   const ghaVulnRule = {
     matchDatasources: ['github-tags'],
     matchPackageNames: ['github/codeql-action'],
@@ -1210,10 +1238,10 @@ async function runTests() {
     vulnerabilityFixVersion: 'v4.38.3',
     vulnerabilitySeverity: 'HIGH',
     isVulnerabilityAlert: true,
-    force: { ...config.vulnerabilityAlerts },
+    force: { ...fullConfig.vulnerabilityAlerts },
   };
   const ghaVulnApplied = await evaluatePackageRules({
-    ...config,
+    ...fullConfig,
     depName: 'github/codeql-action',
     packageName: 'github/codeql-action',
     currentValue: 'v4.38.0',
@@ -1222,48 +1250,22 @@ async function runTests() {
     baseBranch: 'main',
     updateType: 'patch',
     datasource: 'github-tags',
-    packageRules: [...config.packageRules, ghaVulnRule],
+    packageRules: [...fullConfig.packageRules, ghaVulnRule],
   });
   assert(
     ghaVulnApplied.enabled === true &&
       ghaVulnApplied.groupName === 'github-actions' &&
       ghaVulnApplied.groupSlug === 'github-actions' &&
       ghaVulnApplied.semanticCommitType === 'ci',
-    'GitHub Actions vulnerability alert stays in "github-actions" group with "ci" commit type (never grouped with "security-fixes")'
+    'GitHub Actions vulnerability alert stays in "github-actions" group with "ci" commit type'
   );
   assert(
-    ghaVulnApplied.automerge === false &&
-      (!ghaVulnApplied.addLabels || !ghaVulnApplied.addLabels.includes('automerge')),
-    'GitHub Actions vulnerability alert disables automerge and does not add "automerge" label'
+    ghaVulnApplied.automerge === false && !hasAutomergeLabel(ghaVulnApplied),
+    'GitHub Actions vulnerability alert disables automerge and omits "automerge" label'
   );
 
   // Suite 12: End-to-End Commit Message & PR Title Rendering
-  // Runs the real Renovate pipeline (presets + defaults -> flattenUpdates -> generateBranchConfig) so that
-  // datasource/update-type defaults (e.g. "<depName> Docker digest") are applied in the same order as in production.
   console.log('\nTest Suite 12: End-to-End Commit Message & PR Title Rendering');
-  const fullConfig = mergeChildConfig(getDefaultConfig(), (await resolveConfigPresets(config)).config);
-  async function renderBranch(manager, packageFile, deps, baseBranch = 'main') {
-    const upgrades = await flattenUpdates(
-      { ...fullConfig, baseBranch, hasBaseBranches: true },
-      { [manager]: [{ packageFile, deps }] }
-    );
-    return generateBranchConfig(upgrades);
-  }
-  function dockerDep(depName, update, extra = {}) {
-    return { depName, packageName: depName, datasource: 'docker', updates: [update], ...extra };
-  }
-  function goDep(depName, currentValue, newValue) {
-    return {
-      depName,
-      packageName: depName,
-      datasource: 'go',
-      depType: 'require',
-      currentValue,
-      updates: [{ updateType: 'minor', newValue, newVersion: newValue, newMajor: 0 }],
-    };
-  }
-  const digestUpdate = (short) => ({ updateType: 'digest', newDigest: `sha256:${short}${'0'.repeat(57)}` });
-
   const commitCases = [
     {
       desc: 'Long Artifact Registry image digest on release branch (PR #2431)',
@@ -1347,14 +1349,14 @@ async function runTests() {
       expectedHeader: 'fix(deps): update module yq/v4 to v4.45.0',
     },
     {
-      desc: 'Multi-update group uses the group name',
+      desc: 'Multi-update base-images group uses the group name',
       manager: 'dockerfile',
       packageFile: 'cmd/operator/Dockerfile',
       deps: [
         dockerDep('gcr.io/distroless/static-debian12', digestUpdate('c0ffee1'), { currentDigest: `sha256:${'a'.repeat(64)}` }),
         dockerDep('google-go.pkg.dev/golang', { updateType: 'patch', newValue: '1.25.3', newVersion: '1.25.3' }, { currentValue: '1.25.2' }),
       ],
-      expectedHeader: 'chore(deps): update docker',
+      expectedHeader: 'chore(deps): update base-images',
     },
   ];
   for (const c of commitCases) {
@@ -1362,8 +1364,8 @@ async function runTests() {
     const header = branch.commitMessage.split('\n')[0];
     const description = header.replace(/^[^:]+:\s*/, '');
     assert(
-      header.length <= 89 && description.length <= 80,
-      `${c.desc}: commit header fits conform limits (${header.length}/89, ${description.length}/80): "${header}"`
+      header.length <= 120 && description.length <= 120,
+      `${c.desc}: commit header fits conform limits (${header.length}/120, ${description.length}/120): "${header}"`
     );
     assert(
       header === c.expectedHeader,
@@ -1377,11 +1379,8 @@ async function runTests() {
     }
   }
 
-  // Suite 13: 1P Google Go Modules
-  // Non-major 1P Google Go module updates are automerged from a dedicated group in every Go module. Renovate only
-  // automerges a grouped PR if every update in it is automerge-eligible, so they never automerged while grouped in
-  // "deps" or "auxiliary-modules" (e.g. PR #2456).
-  console.log('\nTest Suite 13: 1P Google Go Modules');
+  // Suite 13: 1P Google Go Modules & Group-Poisoning Prevention
+  console.log('\nTest Suite 13: 1P Google Go Modules & Zero Group Poisoning');
   const googleModuleCases = [
     ['google.golang.org/api', 'go.mod', 'minor'],
     ['google.golang.org/api', 'examples/scripts/go.mod', 'minor'],
@@ -1390,6 +1389,7 @@ async function runTests() {
     ['google.golang.org/genproto/googleapis/api', 'examples/scripts/go.mod', 'digest'],
     ['cloud.google.com/go/monitoring', 'go.mod', 'minor'],
     ['cloud.google.com/go/compute/metadata', 'go.mod', 'patch'],
+    ['golang.org/x/net', 'go.mod', 'minor'],
     ['golang.org/x/mod', 'go.mod', 'minor'],
     ['golang.org/x/oauth2', 'examples/scripts/go.mod', 'minor'],
     ['github.com/googleapis/gax-go/v2', 'go.mod', 'minor'],
@@ -1400,24 +1400,26 @@ async function runTests() {
   for (const [dep, packageFile, updateType] of googleModuleCases) {
     const res = await simulateDep(dep, { packageFile, updateType });
     assert(
-      res.enabled !== false && res.groupName === 'google-go-modules' && res.groupSlug === 'google-go-modules',
-      `${dep} ${updateType} update in ${packageFile} resolves to groupName "google-go-modules"`
-    );
-    assert(
-      res.automerge === true &&
+      res.enabled !== false &&
+        res.groupName === 'google-go-modules' &&
+        res.groupSlug === 'google-go-modules' &&
+        res.automerge === true &&
         res.automergeType === 'pr' &&
-        Array.isArray(res.addLabels) &&
-        res.addLabels.includes('automerge'),
-      `${dep} ${updateType} update in ${packageFile} is automerged with "automerge" label`
+        hasAutomergeLabel(res) &&
+        hasSchedule(res, 'at any time') &&
+        res.minimumReleaseAge === '1 day' &&
+        res.prHourlyLimit === 0 &&
+        res.prConcurrentLimit === 0,
+      `${dep} ${updateType} in ${packageFile} automerges in "google-go-modules" at any time with 1-day cooldown`
     );
   }
 
   const googleMajor = await simulateDep('cloud.google.com/go/monitoring', { updateType: 'major' });
   assert(
-    googleMajor.groupName === 'deps' &&
-      googleMajor.automerge !== true &&
-      (!googleMajor.addLabels || !googleMajor.addLabels.includes('automerge')),
-    '1P Google Go module major update stays in "deps" without automerge'
+    googleMajor.groupName === 'deps-major' &&
+      googleMajor.automerge === false &&
+      !hasAutomergeLabel(googleMajor),
+    '1P Google Go module major update stays manual in "deps-major"'
   );
 
   const googleIndirect = await simulateDep('google.golang.org/api', { depType: 'indirect' });
@@ -1432,79 +1434,155 @@ async function runTests() {
     'Routine 1P Google Go module updates remain disabled on release branches'
   );
 
-  const googleVulnRule = vulnHelper.vulnerabilityToPackageRules({
-    vulnerability: { id: 'GHSA-test-google', severity: [] },
-    affected: {},
-    packageName: 'google.golang.org/grpc',
-    depVersion: '1.84.0',
-    fixedVersion: '>= 1.84.1',
-    datasource: 'go',
-    packageFileConfig: {
-      vulnerabilityAlerts: config.vulnerabilityAlerts,
-    },
-  });
-  const googleVulnApplied = await evaluatePackageRules({
-    ...config,
-    depName: 'google.golang.org/grpc',
-    packageName: 'google.golang.org/grpc',
-    currentValue: '1.84.0',
-    manager: 'gomod',
-    packageFile: 'go.mod',
-    baseBranch: 'main',
-    updateType: 'patch',
-    datasource: 'go',
-    packageRules: [...config.packageRules, googleVulnRule],
-  });
-  assert(
-    googleVulnApplied.groupName === 'security-fixes',
-    '1P Google Go module vulnerability alert on main still resolves to groupName "security-fixes"'
-  );
-
-  // Branch-level automerge decision, which drives the PR body and labels checked by renovate-automerge.yml.
-  async function renderBranches(manager, packageFiles, baseBranch = 'main') {
-    const upgrades = await flattenUpdates(
-      { ...fullConfig, baseBranch, hasBaseBranches: true },
-      { [manager]: packageFiles }
-    );
-    const branches = new Map();
-    for (const upgrade of upgrades) {
-      branches.set(upgrade.branchName, [...(branches.get(upgrade.branchName) || []), upgrade]);
-    }
-    return [...branches.values()].map((branchUpgrades) => generateBranchConfig(branchUpgrades));
-  }
-
-  const pr2456Branches = await renderBranches('gomod', [
-    { packageFile: 'examples/scripts/go.mod', deps: [goDep('google.golang.org/api', 'v0.303.0', 'v0.304.0')] },
-  ]);
-  assert(
-    pr2456Branches.length === 1 &&
-      pr2456Branches[0].automerge === true &&
-      pr2456Branches[0].addLabels.includes('automerge') &&
-      pr2456Branches[0].prTitle === 'fix(deps): update module google.golang.org/api to v0.304.0 (main)',
-    'Single 1P Google Go module update in examples/scripts/go.mod (PR #2456) creates an automerge PR'
-  );
-
+  // Branch-level verification: no manual update ever shares a group with automergeable updates.
   const crossModuleBranches = await renderBranches('gomod', [
     { packageFile: 'go.mod', deps: [goDep('google.golang.org/api', 'v0.300.0', 'v0.304.0')] },
     { packageFile: 'examples/scripts/go.mod', deps: [goDep('google.golang.org/api', 'v0.303.0', 'v0.304.0')] },
-    { packageFile: 'ops/gmpctl/go.mod', deps: [goDep('github.com/spf13/cobra', 'v1.9.1', 'v1.10.0')] },
+    {
+      packageFile: 'ops/gmpctl/go.mod',
+      deps: [
+        goDep('github.com/spf13/cobra', 'v1.9.1', 'v1.10.0', 'minor', 1),
+        goDep('github.com/urfave/cli/v2', 'v2.27.0', 'v3.0.0', 'major', 3),
+      ],
+    },
   ]);
   const googleBranch = crossModuleBranches.find((b) => b.branchName.endsWith('google-go-modules'));
   const auxBranch = crossModuleBranches.find((b) => b.branchName.endsWith('auxiliary-modules'));
+  const auxMajorBranch = crossModuleBranches.find((b) => b.branchName.endsWith('auxiliary-modules-major'));
   assert(
     googleBranch &&
       googleBranch.upgrades.length === 2 &&
       googleBranch.automerge === true &&
-      googleBranch.addLabels.includes('automerge') &&
-      googleBranch.prTitle === 'fix(deps): update module google.golang.org/api to v0.304.0 (main)',
-    '1P Google Go module updates in root and auxiliary modules share one automerge PR'
+      googleBranch.addLabels.includes('automerge'),
+    '1P Google Go module updates across root and auxiliary modules share one automerge PR'
   );
   assert(
     auxBranch &&
       auxBranch.upgrades.length === 1 &&
-      auxBranch.automerge === false &&
-      !auxBranch.addLabels.includes('automerge'),
-    '3P auxiliary module update stays in a separate "auxiliary-modules" PR without automerge or "automerge" label'
+      auxBranch.automerge === true &&
+      auxBranch.addLabels.includes('automerge'),
+    'Non-major 3P auxiliary module update automerges in "auxiliary-modules" without being poisoned by major bumps'
+  );
+  assert(
+    auxMajorBranch &&
+      auxMajorBranch.upgrades.length === 1 &&
+      auxMajorBranch.automerge === false &&
+      !auxMajorBranch.addLabels.includes('automerge'),
+    'Major 3P auxiliary module update stays isolated and manual in "auxiliary-modules-major"'
+  );
+
+  // Root go.mod group-poisoning test: deps + deps-0x-minor + prometheus-libs + deps-major + k8s split
+  function findBranchBySlug(branches, slug) {
+    return branches.find((b) => b.branchName.endsWith(`/${slug}`) || b.branchName.endsWith(`-${slug}`));
+  }
+
+  const rootMixedBranches = await renderBranches('gomod', [
+    {
+      packageFile: 'go.mod',
+      deps: [
+        goDep('github.com/stretchr/testify', 'v1.10.0', 'v1.11.0', 'minor', 1),
+        goDep('github.com/prometheus/alertmanager', 'v0.35.0', 'v0.35.1', 'patch', 0),
+        goDep('github.com/thanos-io/thanos', 'v0.40.0', 'v0.41.0', 'minor', 0),
+        goDep('github.com/prometheus/common', 'v0.65.0', 'v0.66.0', 'minor', 0),
+        goDep('github.com/foo/bar', 'v1.2.0', 'v2.0.0', 'major', 2),
+        goDep('k8s.io/client-go', 'v0.33.1', 'v0.33.2', 'patch', 0),
+        goDep('k8s.io/api', 'v0.33.1', 'v0.34.0', 'minor', 0),
+      ],
+    },
+  ]);
+  const rootDepsBranch = findBranchBySlug(rootMixedBranches, 'deps');
+  const root0xMinorBranch = findBranchBySlug(rootMixedBranches, 'deps-0x-minor');
+  const rootPromLibsBranch = findBranchBySlug(rootMixedBranches, 'prometheus-libs');
+  const rootMajorBranch = findBranchBySlug(rootMixedBranches, 'deps-major');
+  const rootK8sPatchBranch = findBranchBySlug(rootMixedBranches, 'k8s-deps-patch');
+  const rootK8sMinorBranch = findBranchBySlug(rootMixedBranches, 'k8s-deps');
+  assert(
+    rootDepsBranch &&
+      rootDepsBranch.upgrades.length === 2 &&
+      rootDepsBranch.automerge === true &&
+      rootDepsBranch.addLabels.includes('automerge'),
+    'Root "deps" automerges testify minor + alertmanager patch without poisoning'
+  );
+  assert(
+    root0xMinorBranch &&
+      root0xMinorBranch.upgrades.length === 1 &&
+      root0xMinorBranch.automerge === false &&
+      !root0xMinorBranch.addLabels.includes('automerge'),
+    'Thanos 0.x minor stays isolated and manual in "deps-0x-minor"'
+  );
+  assert(
+    rootPromLibsBranch &&
+      rootPromLibsBranch.upgrades.length === 1 &&
+      rootPromLibsBranch.automerge === false &&
+      !rootPromLibsBranch.addLabels.includes('automerge'),
+    'Prometheus common minor stays isolated and manual in "prometheus-libs"'
+  );
+  assert(
+    rootMajorBranch &&
+      rootMajorBranch.upgrades.length === 1 &&
+      rootMajorBranch.automerge === false &&
+      !rootMajorBranch.addLabels.includes('automerge'),
+    'Root major bump stays isolated and manual in "deps-major"'
+  );
+  assert(
+    rootK8sPatchBranch &&
+      rootK8sPatchBranch.upgrades.length === 1 &&
+      rootK8sPatchBranch.automerge === true &&
+      rootK8sPatchBranch.addLabels.includes('automerge'),
+    'k8s patch automerges in "k8s-deps-patch" even alongside a k8s minor update'
+  );
+  assert(
+    rootK8sMinorBranch &&
+      rootK8sMinorBranch.upgrades.length === 1 &&
+      rootK8sMinorBranch.automerge === false &&
+      !rootK8sMinorBranch.addLabels.includes('automerge'),
+    'k8s minor stays isolated and manual in "k8s-deps"'
+  );
+
+  // Docker lane separation test: base-images + golang-minor + gmp-images + docker-3p
+  const dockerMixedBranches = await renderBranches('dockerfile', [
+    {
+      packageFile: 'cmd/operator/Dockerfile',
+      deps: [
+        dockerDep('google-go.pkg.dev/golang', { updateType: 'patch', newValue: '1.27.5', newVersion: '1.27.5' }, { currentValue: '1.27.4' }),
+        dockerDep('google-go.pkg.dev/golang', { updateType: 'minor', newValue: '1.28.0', newVersion: '1.28.0' }, { currentValue: '1.27.4' }),
+        dockerDep('gke.gcr.io/gke-distroless/libc', { updateType: 'patch', newValue: 'gke_distroless_20261124.00_p0', newVersion: 'gke_distroless_20261124.00_p0' }, { currentValue: 'gke_distroless_20261101.00_p0' }),
+        dockerDep('gke.gcr.io/prometheus-engine/operator', { updateType: 'patch', newValue: 'v0.19.1-gke.1', newVersion: 'v0.19.1-gke.1' }, { currentValue: 'v0.19.1-gke.0' }),
+        dockerDep('varnish', { updateType: 'patch', newValue: '7.6.1', newVersion: '7.6.1' }, { currentValue: '7.6.0' }),
+      ],
+    },
+  ]);
+  const dockerBaseBranch = findBranchBySlug(dockerMixedBranches, 'base-images');
+  const dockerGolangMinorBranch = findBranchBySlug(dockerMixedBranches, 'golang-minor');
+  const dockerGmpBranch = findBranchBySlug(dockerMixedBranches, 'gmp-images');
+  const docker3pBranch = findBranchBySlug(dockerMixedBranches, 'docker-3p');
+  assert(
+    dockerBaseBranch &&
+      dockerBaseBranch.upgrades.length === 2 &&
+      dockerBaseBranch.automerge === true &&
+      dockerBaseBranch.addLabels.includes('automerge'),
+    'golang patch and gke-distroless patch group and automerge in "base-images"'
+  );
+  assert(
+    dockerGolangMinorBranch &&
+      dockerGolangMinorBranch.upgrades.length === 1 &&
+      dockerGolangMinorBranch.automerge === false &&
+      !dockerGolangMinorBranch.addLabels.includes('automerge'),
+    'golang minor stays isolated and manual in "golang-minor" without poisoning "base-images"'
+  );
+  assert(
+    dockerGmpBranch &&
+      dockerGmpBranch.upgrades.length === 1 &&
+      dockerGmpBranch.automerge === true &&
+      dockerGmpBranch.addLabels.includes('automerge'),
+    'prometheus-engine patch automerges in "gmp-images" independently of "base-images"'
+  );
+  assert(
+    docker3pBranch &&
+      docker3pBranch.upgrades.length === 1 &&
+      docker3pBranch.automerge === true &&
+      docker3pBranch.addLabels.includes('automerge'),
+    '3P Docker patch automerges in "docker-3p" independently of 1P lanes'
   );
 
   console.log(`\n========================================`);

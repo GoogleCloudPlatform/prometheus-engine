@@ -3,24 +3,27 @@
   extends: [
     'config:recommended',
   ],
-  // Process main branch and all active release branches (unmaintained branches renamed to archive/* are ignored)
+  // Process main branch and active X.Y release branches (ignores archive/* and one-off X.Y.Z point-release branches)
   baseBranchPatterns: [
     'main',
-    '/^release/.*$/',
+    '/^release\\/\\d+\\.\\d+$/',
   ],
-  // Schedule updates on weekends to match weekly dependabot interval
+  // Schedule routine 3P updates on weekends (fast-lane 1P rules and security alerts override this to run at any time)
   schedule: [
     'every weekend',
   ],
-  // Cooldown / stability period of 7 days before creating PRs
+  // Cooldown / stability period of 7 days before creating routine 3P PRs
   minimumReleaseAge: '7 days',
+  // Remove hourly throttling and raise concurrency cap so open manual PRs do not starve release branches
+  prHourlyLimit: 0,
+  prConcurrentLimit: 25,
   // Format commit messages to adhere to Conventional Commits and .conform.yaml
   semanticCommits: 'enabled',
   semanticCommitType: 'chore',
   semanticCommitScope: 'deps',
   commitMessageTopic: '{{depName}}',
-  // Automatically rebase PRs when they become conflicted
-  rebaseWhen: 'conflicted',
+  // Auto-detect rebase policy (release/* overrides this to 'behind-base-branch' for strict status checks)
+  rebaseWhen: 'auto',
   // Exclude test data, node modules, vendored assets, and built UI artifacts
   ignorePaths: [
     '**/node_modules/**',
@@ -40,25 +43,64 @@
     'gomodTidy',
     'gomodUpdateImportPaths',
   ],
-  // Surface GitHub and OSV vulnerability alerts across all branches (use lowest fix strategy to minimize churn on release branches)
+  // Surface GitHub and OSV vulnerability alerts across all branches immediately using the lowest fixed version.
+  // Keep vulnerability alerts ungrouped by default so a broken auxiliary module never blocks root go.mod fixes,
+  // while explicitly grouping OpenTelemetry and root Kubernetes modules in lockstep via force rules.
   vulnerabilityAlerts: {
     enabled: true,
+    groupName: null,
+    groupSlug: null,
     vulnerabilityFixStrategy: 'lowest',
+    schedule: [
+      'at any time',
+    ],
+    minimumReleaseAge: null,
+    prHourlyLimit: 0,
+    prConcurrentLimit: 0,
     packageRules: [
       {
-        description: 'Group and automerge non-workflow vulnerability fixes',
+        description: 'Automerge non-workflow vulnerability fixes individually',
         matchManagers: [
           '!github-actions',
         ],
         enabled: true,
         semanticCommitType: 'chore',
-        groupName: 'security-fixes',
-        groupSlug: 'security-fixes',
         automerge: true,
         automergeType: 'pr',
         addLabels: [
           'automerge',
         ],
+      },
+      {
+        description: 'Group OpenTelemetry vulnerability fixes in lockstep to prevent schema URL and API skew',
+        matchManagers: [
+          'gomod',
+        ],
+        matchPackageNames: [
+          'go.opentelemetry.io/otel',
+          'go.opentelemetry.io/otel/**',
+        ],
+        force: {
+          groupName: 'otel-security',
+          groupSlug: 'otel-security',
+        },
+      },
+      {
+        description: 'Group root Kubernetes vulnerability fixes in lockstep to prevent API version skew',
+        matchManagers: [
+          'gomod',
+        ],
+        matchFileNames: [
+          'go.mod',
+        ],
+        matchPackageNames: [
+          'k8s.io/**',
+          'sigs.k8s.io/**',
+        ],
+        force: {
+          groupName: 'k8s-security',
+          groupSlug: 'k8s-security',
+        },
       },
       {
         description: 'Keep GitHub Actions workflow vulnerability updates separate and require manual review',
@@ -67,9 +109,11 @@
         ],
         enabled: true,
         semanticCommitType: 'ci',
-        groupName: 'github-actions',
-        groupSlug: 'github-actions',
         automerge: false,
+        force: {
+          groupName: 'github-actions',
+          groupSlug: 'github-actions',
+        },
       },
     ],
   },
@@ -149,22 +193,7 @@
       semanticCommitType: 'ci',
       automerge: false,
     },
-    // Docker updates
-    {
-      description: 'Group and automerge Docker image updates',
-      matchManagers: [
-        'dockerfile',
-        'custom.regex',
-      ],
-      groupName: 'docker',
-      groupSlug: 'docker',
-      automerge: true,
-      automergeType: 'pr',
-      addLabels: [
-        'automerge',
-      ],
-    },
-    // Short commit/PR topics so single-update commit headers fit .conform.yaml limits (header <= 89, description <= 80).
+    // Short commit/PR topics so single-update commit headers fit .conform.yaml limits (header <= 120, description <= 120).
     // Multi-update groups are unaffected as they use the "{{groupName}}" topic.
     {
       description: 'Use the image basename instead of the docker datasource default topic ("<full depName> Docker tag/digest")',
@@ -185,8 +214,9 @@
       ],
       commitMessageTopic: 'module {{{replace "^(?:[^/]+/)*?([^/]+/[^/]+)$" "$1" depName}}}',
     },
+    // Container images Lane 1: GMP component images (fast-lane patch/build/revision updates)
     {
-      description: 'Parse patch, build (-gmp.N), and revision (-gke.N) versions for prometheus-engine images',
+      description: 'Parse patch, build (-gmp.N), and revision (-gke.N) versions and bypass cooldown/schedule for prometheus-engine images',
       matchManagers: [
         'dockerfile',
         'custom.regex',
@@ -197,6 +227,12 @@
         'gcr.io/gke-release/prometheus-engine/**',
       ],
       versioning: 'regex:^v?(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?:gmp|gke)\\.(?<build>\\d+)(?:-gke\\.(?<revision>\\d+))?$',
+      schedule: [
+        'at any time',
+      ],
+      minimumReleaseAge: null,
+      prHourlyLimit: 0,
+      prConcurrentLimit: 0,
     },
     {
       description: 'Allow only patch, build, and revision updates for prometheus-engine images (disable major and minor bumps)',
@@ -215,6 +251,30 @@
       ],
       enabled: false,
     },
+    {
+      description: 'Group and automerge GMP component image patch and digest updates immediately',
+      matchManagers: [
+        'dockerfile',
+        'custom.regex',
+      ],
+      matchPackageNames: [
+        'gke.gcr.io/prometheus-engine/**',
+        'gke-release/prometheus-engine/**',
+        'gcr.io/gke-release/prometheus-engine/**',
+      ],
+      matchUpdateTypes: [
+        'patch',
+        'digest',
+      ],
+      groupName: 'gmp-images',
+      groupSlug: 'gmp-images',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    // Container images Lane 2: 1P Google base/toolchain images (fast-lane security patching without weekend wait)
     // Map YYYYMMDD to ?<patch> so updates remain enabled on release/* branches (which disable major/minor Docker updates).
     {
       description: 'Parse date-based tags for gke-distroless images as patch updates',
@@ -228,115 +288,171 @@
       versioning: 'regex:^gke_distroless_(?<patch>\\d+)\\.(?<build>\\d+)_p(?<revision>\\d+)$',
     },
     {
-      description: 'Disable minimum release age for 1P Google container images (GCR and Artifact Registry do not expose release timestamps)',
+      description: 'Run 1P Google base/toolchain images at any time without release age or concurrency caps',
       matchManagers: [
         'dockerfile',
         'custom.regex',
       ],
       matchPackageNames: [
-        'gke.gcr.io/**',
-        'gcr.io/distroless/**',
-        'gcr.io/gke-release/**',
         'google-go.pkg.dev/**',
+        'gke.gcr.io/gke-distroless/**',
+        'gke.gcr.io/debian-base',
+        'gcr.io/distroless/**',
         '*-docker.pkg.dev/serverless-runtimes/**',
       ],
+      schedule: [
+        'at any time',
+      ],
       minimumReleaseAge: null,
+      prHourlyLimit: 0,
+      prConcurrentLimit: 0,
     },
-    // Auxiliary Go modules (tools, examples, ops/gmpctl)
     {
-      description: 'Group auxiliary Go module dependencies (tools, examples, ops/gmpctl)',
+      description: 'Group and automerge 1P Google base/toolchain image patch and digest updates immediately',
       matchManagers: [
-        'gomod',
-      ],
-      matchFileNames: [
-        'tools/go.mod',
-        'examples/**',
-        'ops/gmpctl/**',
-      ],
-      groupName: 'auxiliary-modules',
-      groupSlug: 'auxiliary-modules',
-    },
-    // Root Go modules: k8s, OpenTelemetry, and general deps
-    {
-      description: 'Group dep updates for k8s as they typically break by assuming all k8s modules are upgraded at the same time',
-      matchManagers: [
-        'gomod',
-      ],
-      matchFileNames: [
-        'go.mod',
+        'dockerfile',
+        'custom.regex',
       ],
       matchPackageNames: [
-        'k8s.io/**',
-        'sigs.k8s.io/**',
-      ],
-      groupName: 'k8s-deps',
-      groupSlug: 'k8s-deps',
-    },
-    {
-      description: 'Group OpenTelemetry Go modules to prevent version skew',
-      matchManagers: [
-        'gomod',
-      ],
-      matchPackageNames: [
-        'go.opentelemetry.io/otel',
-        'go.opentelemetry.io/otel/**',
-      ],
-      groupName: 'opentelemetry',
-      groupSlug: 'opentelemetry',
-    },
-    {
-      description: 'Group root Go module dependencies into one PR as single update already updates co-located deps',
-      matchManagers: [
-        'gomod',
-      ],
-      matchFileNames: [
-        'go.mod',
-      ],
-      matchPackageNames: [
-        '!k8s.io/**',
-        '!sigs.k8s.io/**',
-        '!go.opentelemetry.io/otel',
-        '!go.opentelemetry.io/otel/**',
-      ],
-      groupName: 'deps',
-      groupSlug: 'deps',
-    },
-    // Automerge SemVer patch updates for root Go modules (excluding k8s, OpenTelemetry, and Prometheus)
-    {
-      description: 'Automerge patch-level Go module updates on main after CI passes',
-      matchManagers: [
-        'gomod',
-      ],
-      matchFileNames: [
-        'go.mod',
+        'google-go.pkg.dev/**',
+        'gke.gcr.io/gke-distroless/**',
+        'gke.gcr.io/debian-base',
+        'gcr.io/distroless/**',
+        '*-docker.pkg.dev/serverless-runtimes/**',
       ],
       matchUpdateTypes: [
         'patch',
         'digest',
       ],
-      matchBaseBranches: [
-        'main',
-      ],
-      matchPackageNames: [
-        '!k8s.io/**',
-        '!sigs.k8s.io/**',
-        '!go.opentelemetry.io/otel',
-        '!go.opentelemetry.io/otel/**',
-        '!github.com/prometheus/**',
-        '!github.com/GoogleCloudPlatform/prometheus',
-        '!github.com/GoogleCloudPlatform/prometheus/**',
-      ],
+      groupName: 'base-images',
+      groupSlug: 'base-images',
       automerge: true,
       automergeType: 'pr',
       addLabels: [
         'automerge',
       ],
     },
-    // Automerge non-major 1P Google Go module updates in all Go modules (root, tools, examples, ops/gmpctl).
-    // They need a dedicated group: Renovate only automerges a grouped PR if every update in it is automerge-eligible,
-    // so they would never automerge in the shared "deps" or "auxiliary-modules" groups.
     {
-      description: 'Group and automerge non-major 1P Google Go module updates on main after CI passes',
+      description: 'Require manual review for Go builder image minor and major bumps to keep go.mod and GOTOOLCHAIN aligned',
+      matchManagers: [
+        'dockerfile',
+        'custom.regex',
+      ],
+      matchPackageNames: [
+        'google-go.pkg.dev/golang',
+      ],
+      matchUpdateTypes: [
+        'major',
+        'minor',
+      ],
+      groupName: 'golang-minor',
+      groupSlug: 'golang-minor',
+      automerge: false,
+    },
+    {
+      description: 'Require manual review for non-Go 1P base image minor and major bumps',
+      matchManagers: [
+        'dockerfile',
+        'custom.regex',
+      ],
+      matchPackageNames: [
+        'google-go.pkg.dev/**',
+        '!google-go.pkg.dev/golang',
+        'gke.gcr.io/gke-distroless/**',
+        'gke.gcr.io/debian-base',
+        'gcr.io/distroless/**',
+        '*-docker.pkg.dev/serverless-runtimes/**',
+      ],
+      matchUpdateTypes: [
+        'major',
+        'minor',
+      ],
+      groupName: 'base-images-minor',
+      groupSlug: 'base-images-minor',
+      automerge: false,
+    },
+    // Container images Lane 3: 3P Docker images (retains weekend schedule and 7-day cooldown)
+    {
+      description: 'Group and automerge non-major 3P Docker image updates after 7-day cooldown',
+      matchManagers: [
+        'dockerfile',
+        'custom.regex',
+      ],
+      matchPackageNames: [
+        '!google-go.pkg.dev/**',
+        '!gke.gcr.io/prometheus-engine/**',
+        '!gke-release/prometheus-engine/**',
+        '!gcr.io/gke-release/prometheus-engine/**',
+        '!gke.gcr.io/gke-distroless/**',
+        '!gke.gcr.io/debian-base',
+        '!gcr.io/distroless/**',
+        '!*-docker.pkg.dev/serverless-runtimes/**',
+      ],
+      matchUpdateTypes: [
+        'minor',
+        'patch',
+        'digest',
+      ],
+      groupName: 'docker-3p',
+      groupSlug: 'docker-3p',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Keep major 3P Docker image updates in a separate manual group',
+      matchManagers: [
+        'dockerfile',
+        'custom.regex',
+      ],
+      matchPackageNames: [
+        '!google-go.pkg.dev/**',
+        '!gke.gcr.io/prometheus-engine/**',
+        '!gke-release/prometheus-engine/**',
+        '!gcr.io/gke-release/prometheus-engine/**',
+        '!gke.gcr.io/gke-distroless/**',
+        '!gke.gcr.io/debian-base',
+        '!gcr.io/distroless/**',
+        '!*-docker.pkg.dev/serverless-runtimes/**',
+      ],
+      matchUpdateTypes: [
+        'major',
+      ],
+      groupName: 'docker-3p-major',
+      groupSlug: 'docker-3p-major',
+      automerge: false,
+    },
+    // Go modules: fast-lane 1P Google Go modules on main (absorbs x/net, x/crypto, grpc ahead of CVE publication)
+    {
+      description: 'Run 1P Google Go module lookups at any time with 1-day cooldown on main',
+      matchManagers: [
+        'gomod',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchPackageNames: [
+        'google.golang.org/**',
+        'cloud.google.com/go',
+        'cloud.google.com/go/**',
+        'golang.org/x/**',
+        'github.com/googleapis/**',
+        'github.com/google/**',
+        'github.com/GoogleCloudPlatform/**',
+        '!github.com/GoogleCloudPlatform/prometheus',
+        '!github.com/GoogleCloudPlatform/prometheus/**',
+      ],
+      schedule: [
+        'at any time',
+      ],
+      minimumReleaseAge: '1 day',
+      prHourlyLimit: 0,
+      prConcurrentLimit: 0,
+    },
+    {
+      description: 'Group and automerge non-major 1P Google Go module updates across all Go modules on main',
       matchManagers: [
         'gomod',
       ],
@@ -367,22 +483,354 @@
         'automerge',
       ],
     },
-    // Release branches policy: disable routine updates for Go modules (security updates remain enabled via vulnerabilityAlerts)
+    // Go modules: Kubernetes dependencies in root go.mod (split patch automerge from manual minor/major)
+    {
+      description: 'Group and automerge Kubernetes patch and digest updates in root go.mod on main',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'go.mod',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchPackageNames: [
+        'k8s.io/**',
+        'sigs.k8s.io/**',
+      ],
+      matchUpdateTypes: [
+        'patch',
+        'digest',
+      ],
+      groupName: 'k8s-deps-patch',
+      groupSlug: 'k8s-deps-patch',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Group Kubernetes minor and major updates together in root go.mod for manual review',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'go.mod',
+      ],
+      matchPackageNames: [
+        'k8s.io/**',
+        'sigs.k8s.io/**',
+      ],
+      matchUpdateTypes: [
+        'major',
+        'minor',
+      ],
+      groupName: 'k8s-deps',
+      groupSlug: 'k8s-deps',
+      automerge: false,
+    },
+    // Go modules: OpenTelemetry (lockstep group; automerge minor/patch/digest on main, keep major manual)
+    {
+      description: 'Group and automerge non-major OpenTelemetry Go module updates in lockstep on main',
+      matchManagers: [
+        'gomod',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchPackageNames: [
+        'go.opentelemetry.io/otel',
+        'go.opentelemetry.io/otel/**',
+      ],
+      matchUpdateTypes: [
+        'minor',
+        'patch',
+        'digest',
+      ],
+      groupName: 'opentelemetry',
+      groupSlug: 'opentelemetry',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Keep major OpenTelemetry Go module updates in a separate manual group',
+      matchManagers: [
+        'gomod',
+      ],
+      matchPackageNames: [
+        'go.opentelemetry.io/otel',
+        'go.opentelemetry.io/otel/**',
+      ],
+      matchUpdateTypes: [
+        'major',
+      ],
+      groupName: 'opentelemetry-major',
+      groupSlug: 'opentelemetry-major',
+      automerge: false,
+    },
+    // Go modules: non-fork Prometheus libraries (patch/digest automerge in deps/auxiliary-modules; minor/major manual)
+    {
+      description: 'Keep minor and major updates for Prometheus libraries in a separate manual group',
+      matchManagers: [
+        'gomod',
+      ],
+      matchPackageNames: [
+        'github.com/prometheus/**',
+        '!github.com/prometheus/prometheus',
+      ],
+      matchUpdateTypes: [
+        'major',
+        'minor',
+      ],
+      groupName: 'prometheus-libs',
+      groupSlug: 'prometheus-libs',
+      automerge: false,
+    },
+    // Go modules: 0.x high-churn dependencies (patch/digest automerge in deps; minor stays manual)
+    {
+      description: 'Keep 0.x minor updates for Thanos and Prometheus Operator in a separate manual group',
+      matchManagers: [
+        'gomod',
+      ],
+      matchPackageNames: [
+        'github.com/thanos-io/thanos',
+        'github.com/prometheus-operator/prometheus-operator',
+        'github.com/prometheus-operator/prometheus-operator/**',
+      ],
+      matchUpdateTypes: [
+        'minor',
+      ],
+      groupName: 'deps-0x-minor',
+      groupSlug: 'deps-0x-minor',
+      automerge: false,
+    },
+    // Go modules: general root go.mod dependencies (split automergeable non-major from manual major so groups never poison)
+    {
+      description: 'Group and automerge root go.mod patch and digest updates on main',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'go.mod',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchUpdateTypes: [
+        'patch',
+        'digest',
+      ],
+      matchPackageNames: [
+        '!k8s.io/**',
+        '!sigs.k8s.io/**',
+        '!go.opentelemetry.io/otel',
+        '!go.opentelemetry.io/otel/**',
+        '!google.golang.org/**',
+        '!cloud.google.com/go',
+        '!cloud.google.com/go/**',
+        '!golang.org/x/**',
+        '!github.com/googleapis/**',
+        '!github.com/google/**',
+        '!github.com/GoogleCloudPlatform/**',
+        '!github.com/prometheus/prometheus',
+      ],
+      groupName: 'deps',
+      groupSlug: 'deps',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Group and automerge root go.mod minor updates on main (excluding 0.x breaking exceptions and Prometheus libs)',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'go.mod',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchUpdateTypes: [
+        'minor',
+      ],
+      matchPackageNames: [
+        '!k8s.io/**',
+        '!sigs.k8s.io/**',
+        '!go.opentelemetry.io/otel',
+        '!go.opentelemetry.io/otel/**',
+        '!google.golang.org/**',
+        '!cloud.google.com/go',
+        '!cloud.google.com/go/**',
+        '!golang.org/x/**',
+        '!github.com/googleapis/**',
+        '!github.com/google/**',
+        '!github.com/GoogleCloudPlatform/**',
+        '!github.com/prometheus/**',
+        '!github.com/thanos-io/thanos',
+        '!github.com/prometheus-operator/prometheus-operator',
+        '!github.com/prometheus-operator/prometheus-operator/**',
+      ],
+      groupName: 'deps',
+      groupSlug: 'deps',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Keep major root go.mod updates in a separate manual group',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'go.mod',
+      ],
+      matchUpdateTypes: [
+        'major',
+      ],
+      matchPackageNames: [
+        '!k8s.io/**',
+        '!sigs.k8s.io/**',
+        '!go.opentelemetry.io/otel',
+        '!go.opentelemetry.io/otel/**',
+        '!github.com/prometheus/**',
+      ],
+      groupName: 'deps-major',
+      groupSlug: 'deps-major',
+      automerge: false,
+    },
+    // Go modules: auxiliary modules (tools, examples, ops/gmpctl)
+    {
+      description: 'Group and automerge auxiliary Go module patch and digest updates on main',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'tools/go.mod',
+        'examples/**',
+        'ops/gmpctl/**',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchUpdateTypes: [
+        'patch',
+        'digest',
+      ],
+      matchPackageNames: [
+        '!go.opentelemetry.io/otel',
+        '!go.opentelemetry.io/otel/**',
+        '!google.golang.org/**',
+        '!cloud.google.com/go',
+        '!cloud.google.com/go/**',
+        '!golang.org/x/**',
+        '!github.com/googleapis/**',
+        '!github.com/google/**',
+        '!github.com/GoogleCloudPlatform/**',
+        '!github.com/prometheus/prometheus',
+      ],
+      groupName: 'auxiliary-modules',
+      groupSlug: 'auxiliary-modules',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Group and automerge auxiliary Go module minor updates on main',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'tools/go.mod',
+        'examples/**',
+        'ops/gmpctl/**',
+      ],
+      matchBaseBranches: [
+        'main',
+      ],
+      matchUpdateTypes: [
+        'minor',
+      ],
+      matchPackageNames: [
+        '!go.opentelemetry.io/otel',
+        '!go.opentelemetry.io/otel/**',
+        '!google.golang.org/**',
+        '!cloud.google.com/go',
+        '!cloud.google.com/go/**',
+        '!golang.org/x/**',
+        '!github.com/googleapis/**',
+        '!github.com/google/**',
+        '!github.com/GoogleCloudPlatform/**',
+        '!github.com/prometheus/**',
+        '!github.com/thanos-io/thanos',
+        '!github.com/prometheus-operator/prometheus-operator',
+        '!github.com/prometheus-operator/prometheus-operator/**',
+      ],
+      groupName: 'auxiliary-modules',
+      groupSlug: 'auxiliary-modules',
+      automerge: true,
+      automergeType: 'pr',
+      addLabels: [
+        'automerge',
+      ],
+    },
+    {
+      description: 'Keep major auxiliary Go module updates in a separate manual group',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'tools/go.mod',
+        'examples/**',
+        'ops/gmpctl/**',
+      ],
+      matchUpdateTypes: [
+        'major',
+      ],
+      matchPackageNames: [
+        '!go.opentelemetry.io/otel',
+        '!go.opentelemetry.io/otel/**',
+        '!github.com/prometheus/**',
+      ],
+      groupName: 'auxiliary-modules-major',
+      groupSlug: 'auxiliary-modules-major',
+      automerge: false,
+    },
+    // Release branch policies: strict status checks require rebasing behind-base-branch PRs automatically
+    {
+      description: 'Always rebase release branch PRs when behind base branch to satisfy strict required status checks',
+      matchBaseBranches: [
+        '/^release\\/\\d+\\.\\d+$/',
+      ],
+      rebaseWhen: 'behind-base-branch',
+    },
+    // Release branch policies: disable routine Go module updates (security alerts remain enabled via vulnerabilityAlerts)
     {
       description: 'Disable routine updates for all Go modules on release branches (security updates remain enabled via vulnerabilityAlerts)',
       matchBaseBranches: [
-        '/^release/.*$/',
+        '/^release\\/\\d+\\.\\d+$/',
       ],
       matchManagers: [
         'gomod',
       ],
       enabled: false,
     },
-    // Release branches policy: allow only patch and digest updates for Dockerfile and GitHub Actions
+    // Release branch policies: allow only patch and digest updates for Dockerfile, custom.regex, and GitHub Actions
     {
-      description: 'Disable major and minor updates for Dockerfile and GitHub Actions on release branches (allow patch, digest, and vulnerability fixes)',
+      description: 'Disable major and minor updates for Dockerfile, custom.regex, and GitHub Actions on release branches (allow patch, digest, and vulnerability fixes)',
       matchBaseBranches: [
-        '/^release/.*$/',
+        '/^release\\/\\d+\\.\\d+$/',
       ],
       matchManagers: [
         'github-actions',
