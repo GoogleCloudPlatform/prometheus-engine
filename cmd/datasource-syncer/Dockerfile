@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.26.11@sha256:dcf06becb8142d3ac50c4615c3230f551a4e754e885287da5f844cf899e62228 AS buildbase
+FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.26.12@sha256:316678d61ca06c78b74570b3c01bad49777d8e6bd935a5d47d3c5bd934343d49 AS buildbase
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /app
