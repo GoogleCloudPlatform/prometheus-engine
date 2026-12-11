@@ -13,9 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# NOTE: examples/inject-gmp-sidecar.sh is generated from
-# charts/inject-gmp-sidecar/inject-gmp-sidecar.sh.tpl by `make regen`.
-
 # Example script that injects a dedicated GMP collector into an existing workload. It adds
 # Prometheus (GMP fork) and config-reloader sidecars, which scrape the workload's metrics
 # endpoint from within the pod and export the metrics to Google Cloud Monitoring.
@@ -63,7 +60,6 @@ if [[ -z "${CLUSTER_NAME}" || -z "${LOCATION}" || -z "${PROJECT_ID}" ]]; then
   exit 1
 fi
 
-# Images come from charts/values.global.yaml, so they are updated together with our manifests.
 DISTROLESS_IMAGE=gke.gcr.io/gke-distroless/bash:gke_distroless_20261124.00_p0
 PROMETHEUS_IMAGE=gke.gcr.io/prometheus-engine/prometheus:v3.13.0-gmp.4-gke.0@sha256:1c3afd8442cf961b4327e44c9de159e700ea42b2d28f7115e58a45406ed787a0
 CONFIG_RELOADER_IMAGE=gke.gcr.io/prometheus-engine/config-reloader:v0.17.3-gke.0
