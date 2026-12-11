@@ -52,6 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -86,26 +87,20 @@ jobs:
             exit 0
           fi
 
-          # 2. Check for modified forbidden or sensitive files (keep in sync with gcm-tests.yml)
-          FORBIDDEN_FILES=$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json files \
-            --jq '[.files[].path | select(
-              . == "Makefile" or
-              (startswith("hack/") and . != "hack/Dockerfile") or
-              startswith(".github/") or
-              endswith(".sh") or
-              endswith(".go")
-            )] | length')
+          # 2. Paginate all changed PR files before querying HEAD/commits so any
+          # concurrent push invalidates the headRefOid check below.
+          FILES_JSON=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename' \
+            | jq -R -s 'split("\n")[:-1]')
 
-          if [ "${FORBIDDEN_FILES}" -ne 0 ]; then
-            echo "Security Warning: PR #${PR_NUMBER} modifies sensitive or logic files; blocking automated merge."
-            exit 1
-          fi
-
-          # 3. Cryptographically verify all commits via GitHub GraphQL
+          # 3. Cryptographically verify all commits and file count via GitHub GraphQL
+          # shellcheck disable=SC2016
           QUERY='query($owner: String!, $repo: String!, $pr: Int!) {
             repository(owner: $owner, name: $repo) {
               pullRequest(number: $pr) {
+                headRefOid
+                changedFiles
                 commits(first: 100) {
+                  totalCount
                   nodes {
                     commit {
                       oid
@@ -124,15 +119,47 @@ jobs:
           OWNER="${REPO%%/*}"
           NAME="${REPO#*/}"
 
-          COMMITS_JSON=$(gh api graphql -F owner="${OWNER}" -F repo="${NAME}" -F pr="${PR_NUMBER}" -f query="${QUERY}")
+          GQL_PR=$(gh api graphql -F owner="${OWNER}" -F repo="${NAME}" -F pr="${PR_NUMBER}" -f query="${QUERY}" --jq '.data.repository.pullRequest')
 
-          TOTAL_COMMITS=$(echo "${COMMITS_JSON}" | jq '.data.repository.pullRequest.commits.nodes | length')
-          if [ "${TOTAL_COMMITS}" -eq 0 ]; then
-            echo "Security Error: No commits found on PR #${PR_NUMBER}."
+          if [ -n "${HEAD_SHA}" ]; then
+            ACTUAL_HEAD_SHA=$(echo "${GQL_PR}" | jq -r '.headRefOid')
+            if [ "${ACTUAL_HEAD_SHA}" != "${HEAD_SHA}" ]; then
+              echo "Security Error: PR head SHA changed (${HEAD_SHA} -> ${ACTUAL_HEAD_SHA}); aborting stale auto-merge run."
+              exit 1
+            fi
+          fi
+
+          EXPECTED_FILES=$(echo "${GQL_PR}" | jq '.changedFiles')
+          FETCHED_FILES=$(echo "${FILES_JSON}" | jq 'length')
+          if [ "${EXPECTED_FILES}" -eq 0 ] || [ "${FETCHED_FILES}" -ne "${EXPECTED_FILES}" ]; then
+            echo "Security Error: Expected ${EXPECTED_FILES} changed file(s) but inspected ${FETCHED_FILES}; refusing incomplete file check."
             exit 1
           fi
 
-          INVALID_COMMITS=$(echo "${COMMITS_JSON}" | jq '[.data.repository.pullRequest.commits.nodes[] | select(
+          # Check for modified forbidden or sensitive files (keep in sync with gcm-tests.yml).
+          # Exempt vendor/ .go and .sh files only when go.mod is also modified (go mod vendor on vendored branches).
+          FORBIDDEN_FILES=$(echo "${FILES_JSON}" | jq '
+            (any(. == "go.mod")) as $has_gomod |
+            [.[] | select(
+              . == "Makefile" or
+              (startswith("hack/") and . != "hack/Dockerfile") or
+              startswith(".github/") or
+              ((endswith(".sh") or endswith(".go")) and (($has_gomod and startswith("vendor/")) | not))
+            )] | length')
+
+          if [ "${FORBIDDEN_FILES}" -ne 0 ]; then
+            echo "Security Warning: PR #${PR_NUMBER} modifies sensitive or logic files; blocking automated merge."
+            exit 1
+          fi
+
+          EXPECTED_COMMITS=$(echo "${GQL_PR}" | jq '.commits.totalCount')
+          TOTAL_COMMITS=$(echo "${GQL_PR}" | jq '.commits.nodes | length')
+          if [ "${TOTAL_COMMITS}" -eq 0 ] || [ "${TOTAL_COMMITS}" -ne "${EXPECTED_COMMITS}" ]; then
+            echo "Security Error: Expected ${EXPECTED_COMMITS} commit(s) on PR #${PR_NUMBER} but verified ${TOTAL_COMMITS}."
+            exit 1
+          fi
+
+          INVALID_COMMITS=$(echo "${GQL_PR}" | jq '[.commits.nodes[] | select(
             .commit.signature.isValid != true or
             .commit.signature.signer.login != "renovate-bot" or
             .commit.signature.keyId != "A1020E7F5FFD673D"
@@ -143,10 +170,18 @@ jobs:
             exit 1
           fi
 
-          echo "All ${TOTAL_COMMITS} commit(s) verified with official Mend Renovate GPG signature (Key ID: A1020E7F5FFD673D)."
+          echo "All ${TOTAL_COMMITS} commit(s) and ${FETCHED_FILES} file(s) verified with official Mend Renovate GPG signature (Key ID: A1020E7F5FFD673D)."
 
           # 4. Approve PR and enable platform auto-merge with rebase (squash merging is disabled on this repository)
           PR_URL=$(echo "${PR_JSON}" | jq -r '.url')
           gh pr review "${PR_URL}" --approve
-          gh pr merge "${PR_URL}" --auto --rebase
+          if ! gh pr merge "${PR_URL}" --auto --rebase; then
+            MERGE_STATE=$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json mergeStateStatus --jq '.mergeStateStatus')
+            if [ "${MERGE_STATE}" = "CLEAN" ]; then
+              gh pr merge "${PR_URL}" --rebase
+            else
+              echo "Error: Failed to enable auto-merge (mergeStateStatus=${MERGE_STATE})."
+              exit 1
+            fi
+          fi
           echo "Successfully approved and enabled auto-merge on ${PR_URL}."
