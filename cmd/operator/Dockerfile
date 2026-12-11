@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.27.4@sha256:9ca562ec61672333bbf60fdccc6af039ff9aae1eeffecfc5402954674daadc5e AS buildbase
+FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.27.5@sha256:414663329f3acb5422b044193e8075255a0b39f6881aab9091c13568268badaf AS buildbase
 WORKDIR /app
 COPY go.mod go.sum ./
 COPY hack/retry.sh hack/retry.sh
@@ -45,10 +45,12 @@ ARG TARGETARCH
 # Go. GOFIPS140 also makes fips140=on the default GODEBUG of the binary, so FIPS
 # 140-3 mode is on at run time without runtime configuration. The builder image
 # defaults to GOEXPERIMENT=boringcrypto, which cannot be combined with GOFIPS140.
-# hack/verify-fips-binary.sh checks the result: keep the version in sync with it.
+# The suffix of the version names one sealed copy of the module: without it, the
+# toolchain chooses the copy. hack/verify-fips-binary.sh checks the result: keep
+# the version in sync with it.
 ENV GOEXPERIMENT=noboringcrypto
 ENV CGO_ENABLED=0
-ENV GOFIPS140=v1.26.0
+ENV GOFIPS140=v1.26.0-cd900eea
 ENV GOOS=${TARGETOS}
 ENV GOARCH=${TARGETARCH}
 COPY cmd/operator cmd/operator

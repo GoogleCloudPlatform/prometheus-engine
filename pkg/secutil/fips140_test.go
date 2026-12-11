@@ -125,7 +125,7 @@ func TestBuiltWithGOFIPS140(t *testing.T) {
 		{doc: "no setting", bi: &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "0"}}}, want: false},
 		{doc: "off", bi: &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "GOFIPS140", Value: "off"}}}, want: false},
 		{doc: "empty", bi: &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "GOFIPS140", Value: ""}}}, want: false},
-		{doc: "frozen module version", bi: &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "0"}, {Key: "GOFIPS140", Value: "v1.26.0"}}}, want: true},
+		{doc: "frozen module version", bi: &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "0"}, {Key: "GOFIPS140", Value: "v1.26.0-cd900eea"}}}, want: true},
 		{doc: "latest", bi: &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "GOFIPS140", Value: "latest"}}}, want: true},
 	} {
 		t.Run(tc.doc, func(t *testing.T) {
