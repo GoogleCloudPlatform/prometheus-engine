@@ -15,7 +15,7 @@
 # Compile the UI assets.
 FROM --platform=$BUILDPLATFORM docker.io/node:23.11.1-bookworm@sha256:9a25b5a6f9a90218b73a62205f111e71de5e4289aee952b4dd7e86f7498f2544 AS assets
 WORKDIR /app
-COPY --from=google-go.pkg.dev/golang:1.26.11@sha256:dcf06becb8142d3ac50c4615c3230f551a4e754e885287da5f844cf899e62228 /usr/local/go /usr/local/
+COPY --from=google-go.pkg.dev/golang:1.26.12@sha256:316678d61ca06c78b74570b3c01bad49777d8e6bd935a5d47d3c5bd934343d49 /usr/local/go /usr/local/
 ENV PATH="/usr/local/go/bin:${PATH}"
 COPY . /app
 RUN pkg/ui/build.sh
@@ -27,7 +27,7 @@ COPY --from=assets /app/pkg/ui/embed.go pkg/ui/embed.go
 COPY --from=assets /app/pkg/ui/static pkg/ui/static
 
 # Build the actual Go binary.
-FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.26.11@sha256:dcf06becb8142d3ac50c4615c3230f551a4e754e885287da5f844cf899e62228 AS buildbase
+FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.26.12@sha256:316678d61ca06c78b74570b3c01bad49777d8e6bd935a5d47d3c5bd934343d49 AS buildbase
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /app
