@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.27.4@sha256:9ca562ec61672333bbf60fdccc6af039ff9aae1eeffecfc5402954674daadc5e AS buildbase
+FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.27.5@sha256:414663329f3acb5422b044193e8075255a0b39f6881aab9091c13568268badaf AS buildbase
 WORKDIR /app
 COPY go.mod go.sum ./
 # Copy the Go vendor directory only if it exists. Vendor folder will automatically
@@ -51,6 +51,6 @@ RUN --mount=type=cache,target=/gocache/mod \
 	GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 	go build -o go-synthetic ./examples/instrumentation/go-synthetic
 
-FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261124.00_p0@sha256:e9ed5a2b607af7b1a94355fbc31aa44ab399c8f0aae8fc7fa2cc58ad58de3fe8
+FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261201.00_p0@sha256:90406447314e466d5a87cd93ffe3230e12ea454b6d2d05220a088caf89f69ffb
 COPY --from=appbase /app/go-synthetic /bin/go-synthetic
 ENTRYPOINT ["/bin/go-synthetic"]
