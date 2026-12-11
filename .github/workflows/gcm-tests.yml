@@ -143,12 +143,20 @@ jobs:
           # pushes). Keep in sync with renovate-automerge.yml.
           RENOVATE_ID=25180681
           RENOVATE_REPO="renovate-bot/GoogleCloudPlatform-_-prometheus-engine"
-          RENOVATE_KEY="A1020E7F5FFD673D"
           if [[ "${PR_AUTHOR_ID}" != "${RENOVATE_ID}" || "${HEAD_REPO}" != "${RENOVATE_REPO}" ]]; then
             use_env gcm-protected "not a maintainer or Renovate PR"
           fi
           if [[ "${SENDER_ID}" != "${RENOVATE_ID}" ]] && ! [[ "${SENDER_ROLE}" =~ ^(admin|maintain)$ ]]; then
             use_env gcm-protected "Renovate PR triggered by non-maintainer"
+          fi
+          # Paginate all changed PR files before querying HEAD/commits so any
+          # concurrent push invalidates the headRefOid check below.
+          FILES_JSON="[]"
+          if ! [[ "${SENDER_ROLE}" =~ ^(admin|maintain)$ ]]; then
+            if ! FILES_JSON="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename' \
+                | jq -R -s 'split("\n")[:-1]')"; then
+              use_env gcm-protected "failed to list Renovate PR files"
+            fi
           fi
           # $owner, $repo and $pr are GraphQL variables, not shell expansions.
           # shellcheck disable=SC2016
@@ -157,15 +165,14 @@ jobs:
               pullRequest(number: $pr) {
                 headRefOid
                 changedFiles
-                files(first: 100) { nodes { path } }
                 commits(first: 100) {
                   totalCount
                   nodes { commit {
                     committer { user { login } }
                     signature {
                       isValid
-                      signer { login }
-                      ... on GpgSignature { keyId }
+                      wasSignedByGitHub
+                      signer { login databaseId }
                     }
                   } }
                 }
@@ -180,12 +187,12 @@ jobs:
             # When a maintainer updates or reopens a Renovate PR, require that
             # the event SHA is still the PR head and every commit is either
             # signed by Mend Renovate or committed by a maintainer.
-            if ! jq -e --arg sha "${HEAD_SHA}" --arg key "${RENOVATE_KEY}" '
+            if ! jq -e --arg sha "${HEAD_SHA}" --argjson renovate_id "${RENOVATE_ID}" '
                 .headRefOid == $sha
                 and (.commits.nodes | length) == .commits.totalCount
                 and .commits.totalCount > 0
                 and all(.commits.nodes[].commit;
-                      (.signature != null and .signature.isValid == true and .signature.signer.login == "renovate-bot" and .signature.keyId == $key)
+                      (.signature != null and .signature.isValid == true and .signature.wasSignedByGitHub == false and .signature.signer.login == "renovate-bot" and .signature.signer.databaseId == $renovate_id)
                       or (.committer.user.login != null and .committer.user.login != ""))
               ' <<< "${PR_JSON}" > /dev/null; then
               use_env gcm-protected "Renovate PR is unsigned or stale"
@@ -195,25 +202,30 @@ jobs:
               if [[ "${login}" != "${SENDER}" ]] && ! [[ "$(role "${login}")" =~ ^(admin|maintain)$ ]]; then
                 use_env gcm-protected "Renovate PR contains commit from non-maintainer ${login}"
               fi
-            done < <(jq -r --arg key "${RENOVATE_KEY}" '
+            done < <(jq -r --argjson renovate_id "${RENOVATE_ID}" '
               .commits.nodes[].commit
-              | select((.signature != null and .signature.isValid == true and .signature.signer.login == "renovate-bot" and .signature.keyId == $key) | not)
+              | select((.signature != null and .signature.isValid == true and .signature.wasSignedByGitHub == false and .signature.signer.login == "renovate-bot" and .signature.signer.databaseId == $renovate_id) | not)
               | .committer.user.login
             ' <<< "${PR_JSON}" | sort -u)
             use_env gcm-auto "Renovate PR updated by maintainer"
           fi
           # Require: the event SHA is still the PR head, every commit is signed
-          # by Mend Renovate, and no file that can change CI behavior is touched.
-          if ! jq -e --arg sha "${HEAD_SHA}" --arg key "${RENOVATE_KEY}" '
+          # by Mend Renovate, and no file that can change CI behavior is touched
+          # (exempting vendor/ .go and .sh files only when go.mod is also modified).
+          if ! jq -e --arg sha "${HEAD_SHA}" --argjson renovate_id "${RENOVATE_ID}" --argjson files "${FILES_JSON}" '
               .headRefOid == $sha
-              and (.files.nodes | length) == .changedFiles
+              and ($files | length) == .changedFiles
+              and .changedFiles > 0
               and (.commits.nodes | length) == .commits.totalCount
               and .commits.totalCount > 0
               and all(.commits.nodes[].commit.signature;
-                    . != null and .isValid == true and .signer.login == "renovate-bot" and .keyId == $key)
-              and all(.files.nodes[].path;
-                    (. == "Makefile" or (startswith("hack/") and . != "hack/Dockerfile") or startswith(".github/")
-                     or endswith(".sh") or endswith(".go")) | not)
+                    . != null and .isValid == true and .wasSignedByGitHub == false and .signer.login == "renovate-bot" and .signer.databaseId == $renovate_id)
+              and (($files | any(. == "go.mod")) as $has_gomod |
+                   all($files[];
+                     (. == "Makefile"
+                      or (startswith("hack/") and . != "hack/Dockerfile")
+                      or startswith(".github/")
+                      or ((endswith(".sh") or endswith(".go")) and (($has_gomod and startswith("vendor/")) | not))) | not))
             ' <<< "${PR_JSON}" > /dev/null; then
             use_env gcm-protected "Renovate PR is unsigned, stale, or touches sensitive files"
           fi
