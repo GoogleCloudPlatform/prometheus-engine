@@ -170,6 +170,10 @@ spec:
         key: "kubernetes.io/arch"
         operator: "Equal"
       securityContext:
+        # Without fsGroup the kubelet does not chown a freshly provisioned
+        # block volume, so a PVC-backed /alertmanager-data mounts root-owned
+        # and the uid-1000 process cannot write to it.
+        fsGroup: 1000
         runAsGroup: 1000
         runAsNonRoot: true
         runAsUser: 1000

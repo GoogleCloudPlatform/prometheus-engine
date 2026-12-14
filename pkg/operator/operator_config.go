@@ -140,6 +140,16 @@ func setupOperatorConfigControllers(op *Operator) error {
 		namespace: op.opts.OperatorNamespace,
 		name:      AlertmanagerSecretName,
 	}
+	// Managed Alertmanager StatefulSet filter.
+	objFilterAlertmanager := namespacedNamePredicate{
+		namespace: op.opts.OperatorNamespace,
+		name:      NameAlertmanager,
+	}
+	// Operator-owned Alertmanager data PVC filter.
+	objFilterAlertmanagerPVC := namespacedNamePredicate{
+		namespace: op.opts.OperatorNamespace,
+		name:      AlertmanagerDataVolumeName,
+	}
 
 	// Reconcile operator-managed resources.
 	err := ctrl.NewControllerManagedBy(op.manager).
@@ -171,6 +181,17 @@ func setupOperatorConfigControllers(op *Operator) error {
 			&corev1.Secret{},
 			enqueueConst(objRequest),
 			builder.WithPredicates(objFilterAlertManagerSecret)).
+		// Re-reconcile when the managed Alertmanager StatefulSet is created
+		// late or re-applied, so the data volume is restored.
+		Watches(
+			&appsv1.StatefulSet{},
+			enqueueConst(objRequest),
+			builder.WithPredicates(objFilterAlertmanager)).
+		// Detect and undo changes to the operator-owned data PVC.
+		Watches(
+			&corev1.PersistentVolumeClaim{},
+			enqueueConst(objRequest),
+			builder.WithPredicates(objFilterAlertmanagerPVC)).
 		Complete(newOperatorConfigReconciler(op.manager.GetClient(), op.opts, op.vpaAvailable))
 	if err != nil {
 		return fmt.Errorf("operator-config controller: %w", err)
@@ -515,11 +536,16 @@ func (config *alertmanagerConfig) UnmarshalYAML(value *yaml.Node) error {
 // ensureAlertmanagerStatefulSet configures the managed Alertmanager instance
 // to reflect the provided spec.
 func (r *operatorConfigReconciler) ensureAlertmanagerStatefulSet(ctx context.Context, spec *monitoringv1.ManagedAlertmanagerSpec) error {
-	if spec == nil {
-		return nil
-	}
-
 	logger, _ := logr.FromContext(ctx)
+
+	// A nil spec means the OperatorConfig was deleted or never set
+	// ManagedAlertmanager. Storage still has to be reconciled so a volume we
+	// previously swapped to a PVC goes back to emptyDir, so this is handled
+	// as spec.Storage == nil rather than returning early.
+	var storage *monitoringv1.AlertmanagerStorageSpec
+	if spec != nil {
+		storage = spec.Storage
+	}
 
 	var sset appsv1.StatefulSet
 	err := r.client.Get(ctx, client.ObjectKey{Namespace: r.opts.OperatorNamespace, Name: NameAlertmanager}, &sset)
@@ -534,14 +560,14 @@ func (r *operatorConfigReconciler) ensureAlertmanagerStatefulSet(ctx context.Con
 		return err
 	}
 
-	return r.reconcileAlertmanagerStorage(ctx, &sset, spec.Storage)
+	return r.reconcileAlertmanagerStorage(ctx, &sset, storage)
 }
 
-// alertmanagerDataVolumeName is the name of the volume backing Alertmanager's
+// AlertmanagerDataVolumeName is the name of the volume backing Alertmanager's
 // --storage.path. Matches manifests/operator.yaml. Used as both the volume
 // name on the StatefulSet pod template and the PVC name in the operator
 // namespace when persistent storage is configured.
-const alertmanagerDataVolumeName = "alertmanager-data"
+const AlertmanagerDataVolumeName = "alertmanager-data"
 
 // reconcileAlertmanagerStorage swaps the Alertmanager data volume between an
 // ephemeral emptyDir and a PVC-backed claim depending on whether the user
@@ -561,12 +587,17 @@ func (r *operatorConfigReconciler) reconcileAlertmanagerStorage(ctx context.Cont
 	logger, _ := logr.FromContext(ctx)
 
 	if spec == nil {
-		// Restore the manifest default emptyDir if a previous spec swapped
-		// it for a PVC reference. Doing this lets users disable persistence
-		// without manually editing the StatefulSet, at the cost of leaving
-		// the PVC behind (intentional — see godoc above).
+		// Restore the manifest default emptyDir, but only when the volume
+		// currently points at the PVC we provisioned. Self-managed
+		// deployments configure their own medium, sizeLimit or claim
+		// directly on the StatefulSet, and ManagedAlertmanager is non-nil
+		// with Storage nil on every existing cluster, so reverting
+		// unconditionally would wipe those out.
+		if !usesOperatorOwnedClaim(sset) {
+			return nil
+		}
 		return r.setAlertmanagerDataVolume(ctx, sset, corev1.Volume{
-			Name:     alertmanagerDataVolumeName,
+			Name:     AlertmanagerDataVolumeName,
 			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		})
 	}
@@ -575,12 +606,12 @@ func (r *operatorConfigReconciler) reconcileAlertmanagerStorage(ctx context.Cont
 		return fmt.Errorf("ensure alertmanager PVC: %w", err)
 	}
 
-	logger.Info("alertmanager storage reconciled", "claim", alertmanagerDataVolumeName, "namespace", r.opts.OperatorNamespace)
+	logger.Info("alertmanager storage reconciled", "claim", AlertmanagerDataVolumeName, "namespace", r.opts.OperatorNamespace)
 
 	return r.setAlertmanagerDataVolume(ctx, sset, corev1.Volume{
-		Name: alertmanagerDataVolumeName,
+		Name: AlertmanagerDataVolumeName,
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-			ClaimName: alertmanagerDataVolumeName,
+			ClaimName: AlertmanagerDataVolumeName,
 		},
 	})
 }
@@ -600,16 +631,15 @@ func (r *operatorConfigReconciler) ensureAlertmanagerPVC(ctx context.Context, sp
 		desiredSpec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
 	}
 
-	pvcKey := client.ObjectKey{Namespace: r.opts.OperatorNamespace, Name: alertmanagerDataVolumeName}
+	pvcKey := client.ObjectKey{Namespace: r.opts.OperatorNamespace, Name: AlertmanagerDataVolumeName}
 	var existing corev1.PersistentVolumeClaim
 	err := r.client.Get(ctx, pvcKey, &existing)
 	if apierrors.IsNotFound(err) {
 		pvc := corev1.PersistentVolumeClaim{
 			Namespace:   pvcKey.Namespace,
 			Name:        pvcKey.Name,
-			Labels:      mergeLabels(componentLabels(NameAlertmanager), spec.VolumeClaim.Labels),
+			Labels:      mergeLabels(spec.VolumeClaim.Labels, componentLabels(NameAlertmanager)),
 			Annotations: copyMap(spec.VolumeClaim.Annotations),
-			Finalizers:  append([]string(nil), spec.VolumeClaim.Finalizers...),
 			Spec:        *desiredSpec,
 		}
 		return r.client.Create(ctx, &pvc)
@@ -702,6 +732,21 @@ func mapsEqual(a, b map[string]string) bool {
 	return true
 }
 
+// usesOperatorOwnedClaim reports whether the Alertmanager data volume points
+// at the PVC this operator provisions. Anything else — the manifest emptyDir,
+// a tuned emptyDir, or a claim the user manages themselves — is not ours to
+// revert.
+func usesOperatorOwnedClaim(sset *appsv1.StatefulSet) bool {
+	for _, v := range sset.Spec.Template.Spec.Volumes {
+		if v.Name != AlertmanagerDataVolumeName {
+			continue
+		}
+		return v.PersistentVolumeClaim != nil &&
+			v.PersistentVolumeClaim.ClaimName == AlertmanagerDataVolumeName
+	}
+	return false
+}
+
 // setAlertmanagerDataVolume replaces the named volume on the Alertmanager
 // pod template. It is a no-op when the existing volume already matches the
 // desired source, so steady-state reconciliations don't churn the
@@ -720,12 +765,12 @@ func (r *operatorConfigReconciler) setAlertmanagerDataVolume(ctx context.Context
 			return nil
 		}
 		sset.Spec.Template.Spec.Volumes[i] = desired
-		return r.client.Patch(ctx, sset, client.MergeFrom(original))
+		return r.client.Patch(ctx, sset, client.StrategicMergeFrom(original))
 	}
 	// Volume not present — append. Should not happen with the shipped
 	// manifest, but keeps the operator self-healing if someone strips it.
 	sset.Spec.Template.Spec.Volumes = append(sset.Spec.Template.Spec.Volumes, desired)
-	return r.client.Patch(ctx, sset, client.MergeFrom(original))
+	return r.client.Patch(ctx, sset, client.StrategicMergeFrom(original))
 }
 
 // volumeSourcesEqual checks whether two VolumeSource values describe the

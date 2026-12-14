@@ -238,6 +238,14 @@ func New(logger logr.Logger, clientConfig *rest.Config, opts Options) (*Operator
 				"metadata.name":      NameAlertmanager,
 			}),
 		},
+		// Scoped to the single operator-owned claim; without this the
+		// cached client would open a cluster-wide PVC informer.
+		&corev1.PersistentVolumeClaim{}: {
+			Field: fields.SelectorFromSet(fields.Set{
+				"metadata.namespace": opts.OperatorNamespace,
+				"metadata.name":      AlertmanagerDataVolumeName,
+			}),
+		},
 	}
 
 	// Determine whether VPA is installed in the cluster. If so, set up the scaling controller.

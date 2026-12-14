@@ -2308,26 +2308,10 @@ spec:
                         namespace; everything else is taken from the caller-provided spec
                         modulo Kubernetes-enforced immutability.
                       properties:
-                        apiVersion:
-                          description: |-
-                            APIVersion defines the versioned schema of this representation of an object.
-                            Servers should convert recognized schemas to the latest internal value, and
-                            may reject unrecognized values.
-                            More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-                          type: string
-                        kind:
-                          description: |-
-                            Kind is a string value representing the REST resource this object represents.
-                            Servers may infer this from the endpoint the client submits requests to.
-                            Cannot be updated.
-                            In CamelCase.
-                            More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-                          type: string
                         metadata:
                           description: |-
-                            EmbeddedObjectMetadata contains labels, annotations and finalizers
-                            applied to the generated PersistentVolumeClaim. Other ObjectMeta
-                            fields are ignored.
+                            EmbeddedObjectMetadata contains labels and annotations applied to the
+                            generated PersistentVolumeClaim. Other ObjectMeta fields are ignored.
                           properties:
                             annotations:
                               additionalProperties:
@@ -2337,15 +2321,6 @@ spec:
                                 integrations such as VolumeSnapshot controllers or storage-class
                                 provisioners that read annotations from the claim.
                               type: object
-                            finalizers:
-                              description: |-
-                                Finalizers applied to the generated resource on creation. The
-                                operator does not strip user-managed finalizers it did not add, so
-                                removing entries from this list does not remove them from the live
-                                object.
-                              items:
-                                type: string
-                              type: array
                             labels:
                               additionalProperties:
                                 type: string
@@ -2360,6 +2335,11 @@ spec:
                             `resources.requests.storage` must be set. See the Kubernetes
                             PersistentVolumeClaim documentation for the full field reference:
                             https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.30/#persistentvolumeclaimspec-v1-core
+
+                            The rules below are enforced by the API server rather than at
+                            reconcile time: a claim the operator cannot create would otherwise
+                            fail mid-Reconcile, before the rule-evaluator secrets are written,
+                            taking rule evaluation down with Alertmanager.
                           properties:
                             accessModes:
                               description: |-
@@ -2556,6 +2536,21 @@ spec:
                                 the PersistentVolume backing this claim.
                               type: string
                           type: object
+                          x-kubernetes-validations:
+                            - message: spec.resources.requests.storage is required
+                              reason: FieldValueRequired
+                              rule: has(self.resources) && has(self.resources.requests)
+                                && 'storage' in self.resources.requests
+                            - message: spec.resources.requests.storage must be greater
+                                than zero
+                              reason: FieldValueInvalid
+                              rule: '!has(self.resources) || !has(self.resources.requests)
+                                || !(''storage'' in self.resources.requests) || quantity(self.resources.requests.storage).isGreaterThan(quantity(''0''))'
+                            - message: spec.volumeMode must be Filesystem; Alertmanager
+                                writes silences and the notification log through a
+                                filesystem
+                              reason: FieldValueInvalid
+                              rule: '!has(self.volumeMode) || self.volumeMode == ''Filesystem'''
                       type: object
                   required:
                     - volumeClaim

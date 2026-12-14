@@ -259,15 +259,13 @@ type AlertmanagerStorageSpec struct {
 // embedded directly in a parent resource's spec. It mirrors prometheus-
 // operator's type of the same name so user-facing YAML feels familiar.
 //
-// Only ObjectMeta fields that customise the claim itself (labels,
-// annotations, finalizers) are honoured; name and namespace are owned by
-// the operator.
+// Only ObjectMeta fields that customise the claim itself (labels and
+// annotations) are honoured; name and namespace are owned by the operator.
+// Finalizers are deliberately not exposed, so a gmp-public editor cannot
+// block deletion of a claim in gmp-system.
 type EmbeddedPersistentVolumeClaim struct {
-	metav1.TypeMeta `json:",inline"`
-
-	// EmbeddedObjectMetadata contains labels, annotations and finalizers
-	// applied to the generated PersistentVolumeClaim. Other ObjectMeta
-	// fields are ignored.
+	// EmbeddedObjectMetadata contains labels and annotations applied to the
+	// generated PersistentVolumeClaim. Other ObjectMeta fields are ignored.
 	// +optional
 	EmbeddedObjectMetadata `json:"metadata,omitempty"`
 
@@ -275,6 +273,14 @@ type EmbeddedPersistentVolumeClaim struct {
 	// `resources.requests.storage` must be set. See the Kubernetes
 	// PersistentVolumeClaim documentation for the full field reference:
 	// https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.30/#persistentvolumeclaimspec-v1-core
+	//
+	// The rules below are enforced by the API server rather than at
+	// reconcile time: a claim the operator cannot create would otherwise
+	// fail mid-Reconcile, before the rule-evaluator secrets are written,
+	// taking rule evaluation down with Alertmanager.
+	// +kubebuilder:validation:XValidation:rule="has(self.resources) && has(self.resources.requests) && 'storage' in self.resources.requests",message="spec.resources.requests.storage is required",reason="FieldValueRequired"
+	// +kubebuilder:validation:XValidation:rule="!has(self.resources) || !has(self.resources.requests) || !('storage' in self.resources.requests) || quantity(self.resources.requests.storage).isGreaterThan(quantity('0'))",message="spec.resources.requests.storage must be greater than zero",reason="FieldValueInvalid"
+	// +kubebuilder:validation:XValidation:rule="!has(self.volumeMode) || self.volumeMode == 'Filesystem'",message="spec.volumeMode must be Filesystem; Alertmanager writes silences and the notification log through a filesystem",reason="FieldValueInvalid"
 	Spec corev1.PersistentVolumeClaimSpec `json:"spec,omitempty"`
 }
 
@@ -292,12 +298,6 @@ type EmbeddedObjectMetadata struct {
 	// provisioners that read annotations from the claim.
 	// +optional
 	Annotations map[string]string `json:"annotations,omitempty"`
-	// Finalizers applied to the generated resource on creation. The
-	// operator does not strip user-managed finalizers it did not add, so
-	// removing entries from this list does not remove them from the live
-	// object.
-	// +optional
-	Finalizers []string `json:"finalizers,omitempty"`
 }
 
 // AlertmanagerEndpoints defines a selection of a single Endpoints object
