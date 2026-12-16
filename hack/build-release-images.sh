@@ -48,7 +48,7 @@ readonly REPO_ROOT
 # Image name and Dockerfile of each release image.
 readonly IMAGES=(
 	"config-reloader:cmd/config-reloader/Dockerfile"
-	"rule-evaluator:cmd/rule-evaluator/Dockerfile"
+	"thanos:cmd/thanos/Dockerfile"
 	"operator:cmd/operator/Dockerfile"
 	"frontend:cmd/frontend/Dockerfile"
 	"example-app:examples/instrumentation/go-synthetic/Dockerfile"

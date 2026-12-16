@@ -39,10 +39,11 @@ set -o pipefail
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)
 readonly REPO_ROOT
 
-# Binaries that are not services and do not check FIPS 140-3 mode at startup, so
-# checks 4 and 5 do not apply to them. Every other binary has to pass them: a
-# new binary either calls secutil.CheckFIPS140 or is listed here deliberately.
-readonly NO_STARTUP_CHECK=(gmp-migrate go-synthetic)
+# Binaries that do not call secutil.CheckFIPS140 at startup, so checks 4 and 5
+# do not apply to them (CLI tools and the unmodified upstream thanos binary).
+# Every other binary has to pass them: a new binary either calls
+# secutil.CheckFIPS140 or is listed here deliberately.
+readonly NO_STARTUP_CHECK=(gmp-migrate go-synthetic thanos)
 
 # Log messages of the startup check, defined in pkg/secutil/fips140.go.
 readonly ENABLED_MSG="FIPS 140-3 mode is enabled"
@@ -237,9 +238,9 @@ audit_image() {
 
 images=("$@")
 if ((${#images[@]} == 0)); then
-	# The same binaries as GOCMDS and GOINSTR in the Makefile.
-	for main in "${REPO_ROOT}"/cmd/*/main.go "${REPO_ROOT}"/examples/instrumentation/*/main.go; do
-		images+=("gmp/$(basename "$(dirname "${main}")")")
+	# The same images as `make bin` builds.
+	for df in "${REPO_ROOT}"/cmd/*/Dockerfile "${REPO_ROOT}"/examples/instrumentation/*/Dockerfile; do
+		images+=("gmp/$(basename "$(dirname "${df}")")")
 	done
 fi
 

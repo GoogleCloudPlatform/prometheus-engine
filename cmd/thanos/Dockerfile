@@ -1,4 +1,4 @@
-# Copyright 2024 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,31 +14,29 @@
 
 FROM --platform=$BUILDPLATFORM google-go.pkg.dev/golang:1.27.5@sha256:414663329f3acb5422b044193e8075255a0b39f6881aab9091c13568268badaf AS buildbase
 WORKDIR /app
-COPY go.mod go.sum ./
+
+# Pin upstream Thanos main commit containing stateless Ruler RW2, GCP IAM query
+# auth, alert restoration, Cloud Console generatorURL templating, and st-storage.
+ARG THANOS_COMMIT=16ee3f8805b507cb516816a65bae8cc017211e35
+ARG THANOS_TARBALL_SHA256=8f5df8b0aa77fac44b2e291e2bac4c2f0a7dd78b485668cbb9b189614ebc951a
+
 COPY hack/retry.sh hack/retry.sh
-# Copy the Go vendor directory only if it exists. Vendor folder will automatically
-# cause 'go build' to use -mod=vendor flag (otherwise -mod=mod is used).
-COPY vendor* vendor
+COPY hack/verify-fips-binary.sh hack/verify-fips-binary.sh
 ENV GOMODCACHE=/gocache/mod
 ENV GOCACHE=/gocache/build
 ENV GOTOOLCHAIN=local
-# Pre-download Go modules with retries before anything else is copied, so this
-# layer is keyed on go.mod/go.sum only and is shared by every image build.
-# proxy.golang.org occasionally resets streams mid-download and `go build` does
-# not retry, which is the most common cause of flaky CI image builds. The build
-# step then runs with GOPROXY=off so it fails loudly instead of using the network.
-# The module cache deliberately lives in this layer rather than in a cache mount:
-# BuildKit may garbage-collect cache mounts between `docker build` invocations
-# (observed on GitHub runners), whereas an evicted layer is simply rebuilt.
-# When vendor/ is populated, go build uses it and needs no module cache.
-RUN if [ ! -d vendor ]; then ./hack/retry.sh go mod download; fi
-# Install yq (used to read the version below) as a native host binary, before any
-# target OS/arch is configured, so cross-arch builds do not try to cgo-compile it.
-COPY tools tools
-RUN --mount=type=cache,target=/gocache/build \
-	CGO_ENABLED=0 GOBIN=/usr/local/bin ./hack/retry.sh go -C tools install github.com/mikefarah/yq/v4
-COPY charts/values.global.yaml charts/values.global.yaml
-COPY hack/verify-fips-binary.sh hack/verify-fips-binary.sh
+
+# Fetch and verify the pinned Thanos source archive, then pre-download its Go
+# modules into an image layer (not a cache mount) so go build runs offline.
+RUN ./hack/retry.sh wget -qO /tmp/thanos.tar.gz \
+	"https://github.com/thanos-io/thanos/archive/${THANOS_COMMIT}.tar.gz" && \
+	echo "${THANOS_TARBALL_SHA256}  /tmp/thanos.tar.gz" | sha256sum -c - && \
+	mkdir -p /src/thanos && \
+	tar -xzf /tmp/thanos.tar.gz --strip-components=1 -C /src/thanos && \
+	rm -f /tmp/thanos.tar.gz && \
+	cd /src/thanos && \
+	/app/hack/retry.sh go mod download
+
 ARG TARGETOS
 ARG TARGETARCH
 # Build against a pinned, frozen version of the Go Cryptographic Module, in pure
@@ -53,20 +51,21 @@ ENV CGO_ENABLED=0
 ENV GOFIPS140=v1.26.0-cd900eea
 ENV GOOS=${TARGETOS}
 ENV GOARCH=${TARGETARCH}
-COPY cmd/rule-evaluator cmd/rule-evaluator
-COPY pkg pkg
-COPY internal internal
+
 RUN --mount=type=cache,target=/gocache/build \
 	export GOPROXY=off && \
+	cd /src/thanos && \
 	GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 	go build \
-	-ldflags="-X github.com/prometheus/common/version.Version=$(yq '.version' charts/values.global.yaml) \
+	-tags "netgo,slicelabels" \
+	-ldflags="-X github.com/prometheus/common/version.Version=${THANOS_COMMIT} \
+	-X github.com/prometheus/common/version.Revision=${THANOS_COMMIT} \
+	-X github.com/prometheus/common/version.Branch=main \
 	-X github.com/prometheus/common/version.BuildDate=$(date --iso-8601=seconds)" \
-	-o rule-evaluator \
-	./cmd/rule-evaluator && \
-	./hack/verify-fips-binary.sh rule-evaluator
-
+	-o /app/thanos \
+	./cmd/thanos && \
+	/app/hack/verify-fips-binary.sh /app/thanos
 
 FROM gke.gcr.io/gke-distroless/static:gke_distroless_20261124.00_p0@sha256:ec32f3df8c80131364c4fa4283c608c4205b456a5824ffe237d06b502d8b8c21
-COPY --from=buildbase /app/rule-evaluator /bin/rule-evaluator
-ENTRYPOINT ["/bin/rule-evaluator"]
+COPY --from=buildbase /app/thanos /bin/thanos
+ENTRYPOINT ["/bin/thanos"]

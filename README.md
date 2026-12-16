@@ -17,7 +17,7 @@ For more documentation and to get started, go to [g.co/cloud/managedprometheus](
 * **[config-reloader](cmd/config-reloader)**: An auxiliary sidecar binary to initiate reloads on configuration file changes.
 * **[frontend](cmd/frontend)**: An authorizing proxy for the Prometheus-compatible query API of GMP. It additionally hosts a query UI.
 * **[operator](cmd/operator)**: A Kubernetes operator for managed metric collection and rule evaluation for GMP.
-* **[rule-evaluator](cmd/rule-evaluator)**: A Prometheus rule evaluation engine that evaluates alerting and recording rules against GMP.
+* **[thanos](cmd/thanos)**: Builds the FIPS-compliant upstream Thanos image used in stateless Ruler mode to evaluate alerting and recording rules against GMP.
 * **[datasource-syncer](cmd/datasource-syncer)**: A periodic job that injects short-lived OAuth2 access tokens into Grafana Prometheus data sources.
 * **[gmp-migrate](cmd/gmp-migrate)**: A standalone CLI tool to convert Prometheus Operator (`PodMonitor`, `ServiceMonitor`) resources to GMP Custom Resources.
 

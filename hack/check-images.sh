@@ -60,8 +60,8 @@ PROMETHEUS_IMAGE=$(go tool -modfile="tools/go.mod" yq '.images.prometheus.image'
 PROMETHEUS_TAG=$(go tool -modfile="tools/go.mod" yq '.images.prometheus.tag' "$VALUES")
 check_image "$PROMETHEUS_IMAGE" "$PROMETHEUS_TAG"
 
-RULE_EVALUATOR_IMAGE=$(go tool -modfile="tools/go.mod" yq '.images.ruleEvaluator.image' "$VALUES")
-RULE_EVALUATOR_TAG=$(go tool -modfile="tools/go.mod" yq '.images.ruleEvaluator.tag' "$VALUES")
-check_image "$RULE_EVALUATOR_IMAGE" "$RULE_EVALUATOR_TAG" true
+THANOS_IMAGE=$(go tool -modfile="tools/go.mod" yq '.images.thanos.image' "$VALUES")
+THANOS_TAG=$(go tool -modfile="tools/go.mod" yq '.images.thanos.tag' "$VALUES")
+check_image "$THANOS_IMAGE" "$THANOS_TAG" true
 
 echo "All images verified"
