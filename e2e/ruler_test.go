@@ -318,11 +318,21 @@ func testRuleEvaluatorConfiguration(ctx context.Context, kubeClient client.Clien
 			if err != nil {
 				return false, err
 			}
-			for _, wantArg := range wantArgs {
-				if !slices.Contains(container.Args, wantArg) {
-					t.Logf("rule-evaluator deployment missing arg %q in %v", wantArg, container.Args)
-					return false, nil
+			if deploy.Spec.Template.Annotations[operator.RuleEvaluatorConfigHashAnnotation] == "" {
+				t.Log("rule-evaluator deployment missing config hash annotation")
+				return false, nil
+			}
+			var gotManaged []string
+			for _, arg := range container.Args {
+				if strings.HasPrefix(arg, "--label=") ||
+					strings.HasPrefix(arg, "--alert.query-url=") ||
+					strings.HasPrefix(arg, "--alert.query-template=") {
+					gotManaged = append(gotManaged, arg)
 				}
+			}
+			if diff := cmp.Diff(wantArgs, gotManaged); diff != "" {
+				t.Logf("diff for rule-evaluator managed args (-want, +got): %s", diff)
+				return false, nil
 			}
 			return true, nil
 		})
@@ -620,22 +630,37 @@ func testCreateRules(
 			}
 			t.Fatalf("debug:\n%s", out.String())
 		}
-		pod, err := ruleEvaluatorPod(ctx, kubeClient, systemNamespace)
-		if err != nil {
-			t.Fatalf("unable to get rule-evaluator pod: %s", err)
-		}
-
+		var pod *corev1.Pod
+		wantRules := []string{"alert:Bar", "record:always_one", "record:bar", "record:foo"}
 		err = wait.PollUntilContextTimeout(ctx, 3*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+			var podErr error
+			pod, podErr = ruleEvaluatorPod(ctx, kubeClient, systemNamespace)
+			if podErr != nil {
+				t.Logf("unable to get ready rule-evaluator pod: %s", podErr)
+				return false, nil
+			}
 			rulesRes, err := getRules(ctx, httpClient, pod.Status.PodIP, 19092)
 			if err != nil {
 				t.Logf("unable to check rule-evaluator rules: %s", err)
 				return false, nil
 			}
-			var totalRules int
+			var gotRules []string
 			for _, g := range rulesRes.Groups {
-				totalRules += len(g.Rules)
+				for _, r := range g.Rules {
+					switch rule := r.(type) {
+					case prometheus.RecordingRule:
+						gotRules = append(gotRules, "record:"+rule.Name)
+					case prometheus.AlertingRule:
+						gotRules = append(gotRules, "alert:"+rule.Name)
+					}
+				}
 			}
-			return totalRules >= 4, nil
+			slices.Sort(gotRules)
+			if diff := cmp.Diff(wantRules, gotRules); diff != "" {
+				t.Logf("unexpected loaded rules (-want, +got): %s", diff)
+				return false, nil
+			}
+			return true, nil
 		})
 		if err != nil {
 			t.Fatalf("failed waiting for rule-evaluator to load rules: %s", err)
