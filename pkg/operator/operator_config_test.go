@@ -23,13 +23,8 @@ import (
 	monitoringv1 "github.com/GoogleCloudPlatform/prometheus-engine/pkg/operator/apis/monitoring/v1"
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
-	promforkconfig "github.com/prometheus/prometheus/config"
-	gcmconfig "github.com/prometheus/prometheus/google/config"
 	"github.com/prometheus/prometheus/google/export"
-	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/require"
-	"go.yaml.in/yaml/v4"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -41,94 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
-
-func TestPrometheusConfigForRuleEvaluator(t *testing.T) {
-	configYAML := `
-rule_files:
-    - /etc/rules/*.yaml
-google_cloud:
-    export:
-        compression: gzip
-        credentials: credentials1.json
-    query:
-        project_id: abc123
-        generator_url: http://example.com/
-        credentials: credentials2.json
-`
-	out := promforkconfig.Config{}
-	if err := yaml.Unmarshal([]byte(configYAML), &out); err != nil {
-		t.Fatal(err)
-	}
-
-	expected := promforkconfig.DefaultConfig
-	// Match defaults that are added on unmarshal.
-	expected.StorageConfig.TSDBConfig = &promforkconfig.TSDBConfig{Retention: &promforkconfig.DefaultTSDBRetentionConfig}
-	expected.RuleFiles = []string{"/etc/rules/*.yaml"}
-	expected.GoogleCloud = gcmconfig.GoogleCloudConfig{
-		Export: gcmconfig.GoogleCloudExportConfig{
-			Compression:     "gzip",
-			CredentialsFile: "credentials1.json",
-		},
-		Query: gcmconfig.GoogleCloudQueryConfig{
-			ProjectID:       "abc123",
-			GeneratorURL:    "http://example.com/",
-			CredentialsFile: "credentials2.json",
-		},
-	}
-	if diff := cmp.Diff(expected, out, cmp.Comparer(labels.Equal), cmpopts.IgnoreUnexported(promforkconfig.Config{})); diff != "" {
-		t.Fatalf("unexpected config from marshaling (-want, +got): %s", diff)
-	}
-
-	// Check if we can marshal correctly.
-	outBytes, err := yaml.Marshal(expected)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Prometheus adds some global marshaling, expect those.
-	// NOTE: Ruler only uses rules_files and google_cloud.
-	expectedYAML := `global:
-    scrape_interval: 1m
-    scrape_timeout: 10s
-    evaluation_interval: 1m
-    metric_name_validation_scheme: utf8
-    metric_name_escaping_scheme: allow-utf-8
-    scrape_native_histograms: false
-    extra_scrape_metrics: false
-runtime:
-    gogc: 75
-rule_files:
-    - /etc/rules/*.yaml
-storage:
-    tsdb:
-        outofordertimewindow: 0
-        retention: {}
-otlp:
-    translation_strategy: UnderscoreEscapingWithSuffixes
-    label_name_underscore_sanitization: true
-    label_name_preserve_multiple_underscores: true
-google_cloud:
-    export:
-        compression: gzip
-        credentials: credentials1.json
-    query:
-        project_id: abc123
-        generator_url: http://example.com/
-        credentials: credentials2.json
-`
-	if diff := cmp.Diff(expectedYAML, string(outBytes)); diff != "" {
-		t.Fatalf("unexpected output of the marshal (-want, +got): %s", diff)
-	}
-
-	// Unmarshal back.
-	out = promforkconfig.Config{}
-	if err := yaml.Unmarshal(outBytes, &out); err != nil {
-		t.Fatal(err)
-	}
-	if diff := cmp.Diff(expected, out, cmp.Comparer(labels.Equal), cmpopts.IgnoreUnexported(promforkconfig.Config{})); diff != "" {
-		t.Fatalf("unexpected config after marshaling (-want, +got): %s", diff)
-	}
-}
 
 func TestEnsureOperatorConfig(t *testing.T) {
 	logger := logr.Discard()
@@ -519,7 +426,9 @@ func TestOperatorConfigReconcileVPAUnavailable(t *testing.T) {
 			Namespace: DefaultOperatorNamespace,
 			Name:      NameRuleEvaluator,
 		}, &ruleEvalCM))
-		require.NotEmpty(t, ruleEvalCM.Data[configFilename])
+		require.NotEmpty(t, ruleEvalCM.Data[RuleEvaluatorQueryConfigFilename])
+		require.NotEmpty(t, ruleEvalCM.Data[RuleEvaluatorRemoteWriteConfigFilename])
+		require.NotEmpty(t, ruleEvalCM.Data[RuleEvaluatorAlertmanagersConfigFilename])
 
 		var amSecret corev1.Secret
 		require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{
