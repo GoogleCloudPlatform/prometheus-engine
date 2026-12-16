@@ -255,9 +255,9 @@ func TestEnsureRuleEvaluatorDeployment(t *testing.T) {
 		GeneratorURL: "http://example.com/",
 	}
 	cmData := map[string]string{"query.yaml": "q1"}
-	secretData := map[string][]byte{"s1": []byte("v1")}
+	secretRV := "1"
 
-	require.NoError(t, r.ensureRuleEvaluatorDeployment(t.Context(), spec, cmData, secretData))
+	require.NoError(t, r.ensureRuleEvaluatorDeployment(t.Context(), spec, cmData, secretRV))
 
 	var got appsv1.Deployment
 	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(deploy), &got))
@@ -278,14 +278,14 @@ func TestEnsureRuleEvaluatorDeployment(t *testing.T) {
 
 	// Re-reconciling with identical inputs is a no-op.
 	rvBefore := got.ResourceVersion
-	require.NoError(t, r.ensureRuleEvaluatorDeployment(t.Context(), spec, cmData, secretData))
+	require.NoError(t, r.ensureRuleEvaluatorDeployment(t.Context(), spec, cmData, secretRV))
 	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(deploy), &got))
 	require.Equal(t, rvBefore, got.ResourceVersion)
 
 	// Clearing GeneratorURL switches back to Cloud Console Metrics Explorer URL and changing config updates hash.
 	spec.GeneratorURL = ""
 	cmData["query.yaml"] = "q2"
-	require.NoError(t, r.ensureRuleEvaluatorDeployment(t.Context(), spec, cmData, secretData))
+	require.NoError(t, r.ensureRuleEvaluatorDeployment(t.Context(), spec, cmData, secretRV))
 	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(deploy), &got))
 	require.Contains(t, got.Spec.Template.Spec.Containers[0].Args, "--alert.query-url=https://console.cloud.google.com")
 	require.Contains(t, got.Spec.Template.Spec.Containers[0].Args, "--alert.query-template="+cloudConsoleAlertQueryTemplate("cluster-project"))

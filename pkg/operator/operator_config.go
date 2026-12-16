@@ -15,6 +15,7 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -244,12 +245,13 @@ func (r *operatorConfigReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	// Mirror the fetched secret data to where the rule-evaluator can
 	// mount and access.
-	if err := r.ensureRuleEvaluatorSecrets(ctx, secretData); err != nil {
+	secretRV, err := r.ensureRuleEvaluatorSecrets(ctx, secretData)
+	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator secrets: %w", err)
 	}
 
 	// Ensure the rule-evaluator deployment flags and rollout hash.
-	if err := r.ensureRuleEvaluatorDeployment(ctx, &config.Rules, configData, secretData); err != nil {
+	if err := r.ensureRuleEvaluatorDeployment(ctx, &config.Rules, configData, secretRV); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator deploy: %w", err)
 	}
 
@@ -402,25 +404,45 @@ func (r *operatorConfigReconciler) makeRuleEvaluatorConfig(ctx context.Context, 
 	return cm, secretData, nil
 }
 
-// ensureRuleEvaluatorSecrets reconciles the Secrets for rule-evaluator.
-func (r *operatorConfigReconciler) ensureRuleEvaluatorSecrets(ctx context.Context, data map[string][]byte) error {
-	secret := &corev1.Secret{
-		Name:        RulesSecretName,
-		Namespace:   r.opts.OperatorNamespace,
-		Annotations: componentAnnotations(),
-		Labels:      rulesLabels(),
-		Data:        make(map[string][]byte),
-	}
-	maps.Copy(secret.Data, data)
+// ensureRuleEvaluatorSecrets reconciles the Secrets for rule-evaluator and returns the
+// mirrored Secret's ResourceVersion, skipping no-op updates so the ResourceVersion only
+// advances when secret data or metadata actually changes.
+func (r *operatorConfigReconciler) ensureRuleEvaluatorSecrets(ctx context.Context, data map[string][]byte) (string, error) {
+	desiredData := make(map[string][]byte, len(data))
+	maps.Copy(desiredData, data)
+	desiredAnnotations := componentAnnotations()
+	desiredLabels := rulesLabels()
 
-	if err := r.client.Update(ctx, secret); apierrors.IsNotFound(err) {
-		if err := r.client.Create(ctx, secret); err != nil {
-			return fmt.Errorf("create rule-evaluator secrets: %w", err)
+	var existing corev1.Secret
+	err := r.client.Get(ctx, client.ObjectKey{Namespace: r.opts.OperatorNamespace, Name: RulesSecretName}, &existing)
+	if apierrors.IsNotFound(err) {
+		secret := &corev1.Secret{
+			Name:        RulesSecretName,
+			Namespace:   r.opts.OperatorNamespace,
+			Annotations: desiredAnnotations,
+			Labels:      desiredLabels,
+			Data:        desiredData,
 		}
-	} else if err != nil {
-		return fmt.Errorf("update rule-evaluator secrets: %w", err)
+		if err := r.client.Create(ctx, secret); err != nil {
+			return "", fmt.Errorf("create rule-evaluator secrets: %w", err)
+		}
+		return secret.ResourceVersion, nil
 	}
-	return nil
+	if err != nil {
+		return "", fmt.Errorf("get rule-evaluator secrets: %w", err)
+	}
+	if maps.EqualFunc(existing.Data, desiredData, bytes.Equal) &&
+		maps.Equal(existing.Annotations, desiredAnnotations) &&
+		maps.Equal(existing.Labels, desiredLabels) {
+		return existing.ResourceVersion, nil
+	}
+	existing.Annotations = desiredAnnotations
+	existing.Labels = desiredLabels
+	existing.Data = desiredData
+	if err := r.client.Update(ctx, &existing); err != nil {
+		return "", fmt.Errorf("update rule-evaluator secrets: %w", err)
+	}
+	return existing.ResourceVersion, nil
 }
 
 // ensureAlertmanagerConfigSecret copies the managed Alertmanager config secret from gmp-public.
@@ -561,7 +583,7 @@ func (r *operatorConfigReconciler) ensureAlertmanagerStatefulSet(ctx context.Con
 // ensureRuleEvaluatorDeployment reconciles the rule-evaluator Deployment's Thanos Ruler
 // CLI flags (external labels and alert query URL/template) and rolls pods when config or
 // mirrored secrets change.
-func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Context, spec *monitoringv1.RuleEvaluatorSpec, configData map[string]string, secretData map[string][]byte) error {
+func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Context, spec *monitoringv1.RuleEvaluatorSpec, configData map[string]string, secretResourceVersion string) error {
 	logger, _ := logr.FromContext(ctx)
 
 	var deploy appsv1.Deployment
@@ -594,7 +616,7 @@ func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Con
 
 	managedArgs := thanosRulerManagedArgs(spec.ExternalLabels, queryProjectID, spec.GeneratorURL)
 	mergedArgs := mergeThanosRulerArgs(evalContainer.Args, managedArgs)
-	configHash := ruleEvaluatorConfigHash(configData, secretData)
+	configHash := ruleEvaluatorConfigHash(configData, secretResourceVersion)
 
 	changed := false
 	if !slices.Equal(evalContainer.Args, mergedArgs) {

@@ -33,8 +33,9 @@ const (
 	// RuleEvaluatorAlertmanagersConfigFilename is the ConfigMap key holding the Thanos Ruler --alertmanagers.config-file YAML.
 	RuleEvaluatorAlertmanagersConfigFilename = "alertmanagers.yaml"
 
-	// RuleEvaluatorConfigHashAnnotation tracks the hash of Thanos Ruler configs and secrets on the pod template
-	// so config changes roll the Deployment (Thanos Ruler /-/reload reloads rule files only).
+	// RuleEvaluatorConfigHashAnnotation tracks the hash of Thanos Ruler configs and the mirrored
+	// rules Secret ResourceVersion on the pod template so config or secret changes roll the Deployment
+	// (Thanos Ruler /-/reload reloads rule files only).
 	RuleEvaluatorConfigHashAnnotation = "monitoring.googleapis.com/rule-evaluator-config-hash"
 
 	gcmHost                  = "monitoring.googleapis.com:443"
@@ -171,16 +172,13 @@ func isManagedThanosFlag(arg string) bool {
 }
 
 // ruleEvaluatorConfigHash computes a deterministic hash over the generated Thanos Ruler
-// ConfigMap and Secret data so the operator rolls pods when either changes.
-func ruleEvaluatorConfigHash(configData map[string]string, secretData map[string][]byte) string {
+// ConfigMap data and the mirrored rules Secret ResourceVersion so the operator rolls pods
+// when either changes without hashing raw secret bytes into a public annotation.
+func ruleEvaluatorConfigHash(configData map[string]string, secretResourceVersion string) string {
 	h := sha256.New()
 	for _, k := range slices.Sorted(maps.Keys(configData)) {
 		_, _ = fmt.Fprintf(h, "cm:%s=%d:%s\n", k, len(configData[k]), configData[k])
 	}
-	for _, k := range slices.Sorted(maps.Keys(secretData)) {
-		_, _ = fmt.Fprintf(h, "secret:%s=%d:", k, len(secretData[k]))
-		_, _ = h.Write(secretData[k])
-		_, _ = h.Write([]byte("\n"))
-	}
+	_, _ = fmt.Fprintf(h, "secret-rv:%s\n", secretResourceVersion)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
