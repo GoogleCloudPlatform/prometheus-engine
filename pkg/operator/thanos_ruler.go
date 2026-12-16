@@ -38,16 +38,17 @@ const (
 	// (Thanos Ruler /-/reload reloads rule files only).
 	RuleEvaluatorConfigHashAnnotation = "monitoring.googleapis.com/rule-evaluator-config-hash"
 
-	gcmHost                  = "monitoring.googleapis.com:443"
-	gcmRemoteWriteV2URL      = "https://monitoring.googleapis.com/v1/prometheus/api/v2/write"
-	gcmRW2ProtobufMessage    = "io.prometheus.write.v2.Request"
-	gcmRW2ModeStatelessST    = "stateless-st"
-	gcmRW2MaxSamplesPerSend  = 200
-	cloudConsoleBaseURL      = "https://console.cloud.google.com"
-	defaultAlertQueryTmpl    = "/graph?g0.expr={{.Expr}}&g0.tab=1"
-	thanosFlagLabel          = "--label"
-	thanosFlagAlertQueryURL  = "--alert.query-url"
-	thanosFlagAlertQueryTmpl = "--alert.query-template"
+	gcmHost                        = "monitoring.googleapis.com:443"
+	gcmRemoteWriteV2URL            = "https://monitoring.googleapis.com/v1/prometheus/api/v2/write"
+	gcmRW2ProtobufMessage          = "io.prometheus.write.v2.Request"
+	gcmRW2ModeStatelessST          = "stateless-st"
+	gcmRW2MaxSamplesPerSend        = 200
+	cloudConsoleBaseURL            = "https://console.cloud.google.com"
+	cloudConsoleMetricsExplorerURL = cloudConsoleBaseURL + "/monitoring/metrics-explorer"
+	defaultAlertQueryTmpl          = "/graph?g0.expr={{.Expr}}&g0.tab=1"
+	thanosFlagLabel                = "--label"
+	thanosFlagAlertQueryURL        = "--alert.query-url"
+	thanosFlagAlertQueryTmpl       = "--alert.query-template"
 )
 
 // thanosQueryConfig matches github.com/thanos-io/thanos/pkg/clientconfig.Config YAML schema.
@@ -130,9 +131,10 @@ func thanosRulerManagedArgs(externalLabels map[string]string, queryProjectID, ge
 		// Thanos --label uses strconv.Unquote on the value portion.
 		args = append(args, fmt.Sprintf("%s=%s=%s", thanosFlagLabel, k, strconv.Quote(externalLabels[k])))
 	}
-	if generatorURL != "" {
+	trimmedGeneratorURL := strings.TrimRight(generatorURL, "/")
+	if trimmedGeneratorURL != "" && trimmedGeneratorURL != cloudConsoleMetricsExplorerURL {
 		args = append(args,
-			fmt.Sprintf("%s=%s", thanosFlagAlertQueryURL, strings.TrimRight(generatorURL, "/")),
+			fmt.Sprintf("%s=%s", thanosFlagAlertQueryURL, trimmedGeneratorURL),
 			fmt.Sprintf("%s=%s", thanosFlagAlertQueryTmpl, defaultAlertQueryTmpl),
 		)
 	} else {
