@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -367,7 +368,7 @@ func (r *operatorConfigReconciler) makeRuleEvaluatorConfig(ctx context.Context, 
 	queryCfg := []thanosQueryConfig{
 		{
 			Scheme:          "https",
-			PathPrefix:      fmt.Sprintf("/v1/projects/%s/location/global/prometheus", queryProjectID),
+			PathPrefix:      fmt.Sprintf("/v1/projects/%s/location/global/prometheus", url.PathEscape(queryProjectID)),
 			StaticAddresses: []string{gcmHost},
 		},
 	}
@@ -702,9 +703,15 @@ func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, 
 			cfg.PathPrefix = am.PathPrefix
 		}
 		if am.Scheme != "" {
+			if am.Scheme != "http" && am.Scheme != "https" {
+				return nil, nil, fmt.Errorf("alertmanager %s/%s: unsupported scheme %q: must be \"http\" or \"https\"", am.Namespace, am.Name, am.Scheme)
+			}
 			cfg.Scheme = am.Scheme
 		}
 		if am.APIVersion != "" {
+			if am.APIVersion != "v1" && am.APIVersion != "v2" {
+				return nil, nil, fmt.Errorf("alertmanager %s/%s: unsupported API version %q: must be \"v1\" or \"v2\"", am.Namespace, am.Name, am.APIVersion)
+			}
 			cfg.APIVersion = am.APIVersion
 		}
 		if am.Timeout != "" {
