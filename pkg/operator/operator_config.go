@@ -720,11 +720,10 @@ func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, 
 
 		// TLS config.
 		if am.TLS != nil {
-			if _, err := monitoringv1.TLSVersionFromString(am.TLS.MinVersion); err != nil {
-				return nil, nil, fmt.Errorf("unable to convert TLS min version: %w", err)
-			}
-			if _, err := monitoringv1.TLSVersionFromString(am.TLS.MaxVersion); err != nil {
-				return nil, nil, fmt.Errorf("unable to convert TLS max version: %w", err)
+			// Thanos clientconfig.TLSConfig uses yaml.UnmarshalStrict and does not support
+			// min_version or max_version; reject them explicitly rather than silently dropping.
+			if am.TLS.MinVersion != "" || am.TLS.MaxVersion != "" {
+				return nil, nil, fmt.Errorf("alertmanager %s/%s: TLS minVersion/maxVersion are not supported by Thanos Ruler", am.Namespace, am.Name)
 			}
 
 			tlsCfg := &thanosTLSConfig{
