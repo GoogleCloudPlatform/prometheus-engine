@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,12 +113,11 @@ func testRuleEvaluatorDeployed(ctx context.Context, kubeClient client.Client) fu
 			}
 
 			// Assert we have the expected annotations.
-			wantedAnnotations := map[string]string{
-				"components.gke.io/component-name":               "managed_prometheus",
-				"cluster-autoscaler.kubernetes.io/safe-to-evict": "true",
+			if got := deploy.Spec.Template.Annotations["components.gke.io/component-name"]; got != "managed_prometheus" {
+				return false, fmt.Errorf("unexpected component-name annotation: got %q, want %q", got, "managed_prometheus")
 			}
-			if diff := cmp.Diff(wantedAnnotations, deploy.Spec.Template.Annotations); diff != "" {
-				return false, fmt.Errorf("unexpected annotations (-want, +got): %s", diff)
+			if got := deploy.Spec.Template.Annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; got != "true" {
+				return false, fmt.Errorf("unexpected safe-to-evict annotation: got %q, want %q", got, "true")
 			}
 			return true, nil
 		})
@@ -217,86 +217,81 @@ func testRuleEvaluatorSecrets(ctx context.Context, kubeClient client.Client) fun
 
 func testRuleEvaluatorConfiguration(ctx context.Context, kubeClient client.Client) func(*testing.T) {
 	return func(t *testing.T) {
+		queryHTTPConfig := ""
+		rwGoogleIAM := ""
+		if !skipGCM {
+			if explicitCredentialsConfigured() {
+				queryHTTPConfig = fmt.Sprintf(`  http_config:
+    google_iam:
+        credentials_file: %s
+`, collectorExplicitCredentials())
+				rwGoogleIAM = fmt.Sprintf(`      google_iam:
+        credentials_file: %s
+`, collectorExplicitCredentials())
+			} else {
+				queryHTTPConfig = `  http_config:
+    google_iam: {}
+`
+				rwGoogleIAM = `      google_iam: {}
+`
+			}
+		}
+
 		replace := func(s string) string {
 			return strings.NewReplacer(
 				"{namespace}", operator.DefaultOperatorNamespace,
 				"{pubNamespace}", operator.DefaultPublicNamespace,
 				"{projectID}", projectID,
-				"{location}", location,
-				"{cluster}", cluster,
-				"{exportCredentialsEntry}", func() string {
-					if !explicitCredentialsConfigured() {
-						return ""
-					}
-					return fmt.Sprintf(`
-    export:
-        credentials: %s`, collectorExplicitCredentials())
-				}(),
-				"{queryCredentialsEntry}", func() string {
-					if !explicitCredentialsConfigured() {
-						return ""
-					}
-					return fmt.Sprintf(`
-        credentials: %s`, collectorExplicitCredentials())
-				}(),
+				"{queryHTTPConfig}", queryHTTPConfig,
+				"{rwGoogleIAM}", rwGoogleIAM,
 			).Replace(s)
 		}
 
 		want := map[string]string{
-			"config.yaml": replace(`global:
-    external_labels:
-        cluster: {cluster}
-        external_key: external_val
-        location: {location}
-        project_id: {projectID}
-alerting:
-    alertmanagers:
-        - follow_redirects: true
-          enable_http2: true
-          scheme: http
-          timeout: 10s
-          api_version: v2
-          static_configs:
-            - targets:
-                - alertmanager.{namespace}:9093
-        - authorization:
-            type: Bearer
-            credentials_file: /etc/secrets/secret_{pubNamespace}_alertmanager-authorization_token
-          tls_config:
+			operator.RuleEvaluatorQueryConfigFilename: replace(`- scheme: https
+  path_prefix: /v1/projects/{projectID}/location/global/prometheus
+  static_configs:
+    - monitoring.googleapis.com:443
+{queryHTTPConfig}`),
+			operator.RuleEvaluatorRemoteWriteConfigFilename: replace(`remote_write:
+    - name: google_cloud
+      url: https://monitoring.googleapis.com/v1/prometheus/api/v2/write
+      protobuf_message: io.prometheus.write.v2.Request
+      mode: stateless-st
+      send_native_histograms: true
+      headers:
+        X-Goog-User-Project: {projectID}
+      queue_config:
+        max_samples_per_send: 200
+        retry_on_http_429: true
+{rwGoogleIAM}`),
+			operator.RuleEvaluatorAlertmanagersConfigFilename: replace(`alertmanagers:
+    - static_configs:
+        - dns+alertmanager.{namespace}.svc:9093
+      scheme: http
+      timeout: 10s
+      api_version: v2
+    - http_config:
+        bearer_token_file: /etc/secrets/secret_{pubNamespace}_alertmanager-authorization_token
+        tls_config:
             cert_file: /etc/secrets/secret_{pubNamespace}_alertmanager-tls_cert
             key_file: /etc/secrets/secret_{pubNamespace}_alertmanager-tls_key
-            insecure_skip_verify: false
-          follow_redirects: true
-          enable_http2: true
-          scheme: https
-          path_prefix: /test
-          timeout: 30s
-          api_version: v2
-          relabel_configs:
-            - source_labels: [__meta_kubernetes_endpoints_name]
-              regex: test-am
-              action: keep
-            - source_labels: [__address__]
-              regex: (.+):\d+
-              target_label: __address__
-              replacement: $1:19093
-              action: replace
-          kubernetes_sd_configs:
-            - role: endpoints
-              kubeconfig_file: ""
-              follow_redirects: true
-              enable_http2: true
-              namespaces:
-                own_namespace: false
-                names:
-                    - monitoring
-rule_files:
-    - /etc/rules/*.yaml
-google_cloud:{exportCredentialsEntry}
-    query:
-        project_id: {projectID}
-        generator_url: http://example.com/{queryCredentialsEntry}
+      static_configs:
+        - dns+test-am.monitoring.svc:19093
+      scheme: https
+      path_prefix: /test
+      timeout: 30s
+      api_version: v2
 `),
+		}
+
+		wantArgs := []string{
+			fmt.Sprintf("--label=cluster=%q", cluster),
+			`--label=external_key="external_val"`,
+			fmt.Sprintf("--label=location=%q", location),
+			fmt.Sprintf("--label=project_id=%q", projectID),
+			"--alert.query-url=http://example.com",
+			"--alert.query-template=/graph?g0.expr={{.Expr}}&g0.tab=1",
 		}
 
 		err := wait.PollUntilContextCancel(ctx, pollDuration, false, func(ctx context.Context) (bool, error) {
@@ -310,12 +305,26 @@ google_cloud:{exportCredentialsEntry}
 				}
 				return false, fmt.Errorf("get configmap: %w", err)
 			}
-			var err error
 			if diff := cmp.Diff(want, cm.Data); diff != "" {
-				err = fmt.Errorf("unexpected configuration (-want, +got): %s", diff)
-				t.Logf("diff for rules configmap: %s", err)
+				t.Logf("diff for rules configmap (-want, +got): %s", diff)
+				return false, nil
 			}
-			return err == nil, nil
+
+			var deploy appsv1.Deployment
+			if err := kubeClient.Get(ctx, client.ObjectKey{Namespace: operator.DefaultOperatorNamespace, Name: operator.NameRuleEvaluator}, &deploy); err != nil {
+				return false, fmt.Errorf("get rule-evaluator deployment: %w", err)
+			}
+			container, err := kube.DeploymentContainer(&deploy, operator.RuleEvaluatorContainerName)
+			if err != nil {
+				return false, err
+			}
+			for _, wantArg := range wantArgs {
+				if !slices.Contains(container.Args, wantArg) {
+					t.Logf("rule-evaluator deployment missing arg %q in %v", wantArg, container.Args)
+					return false, nil
+				}
+			}
+			return true, nil
 		})
 		if err != nil {
 			t.Fatalf("failed waiting for generated rule-evaluator config: %s", err)
@@ -414,7 +423,6 @@ func testCreateRules(
 	return func(t *testing.T) {
 		t.Log("creating rules")
 
-		timeStart := time.Now()
 		replace := strings.NewReplacer(
 			"{project_id}", projectID,
 			"{cluster}", cluster,
@@ -618,15 +626,19 @@ func testCreateRules(
 		}
 
 		err = wait.PollUntilContextTimeout(ctx, 3*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
-			updated, err := isRuntimeInfoUpdatedSince(ctx, httpClient, pod, 19092, timeStart)
+			rulesRes, err := getRules(ctx, httpClient, pod.Status.PodIP, 19092)
 			if err != nil {
-				t.Logf("unable to check rule-evaluator status: %s", err)
+				t.Logf("unable to check rule-evaluator rules: %s", err)
 				return false, nil
 			}
-			return updated, nil
+			var totalRules int
+			for _, g := range rulesRes.Groups {
+				totalRules += len(g.Rules)
+			}
+			return totalRules >= 4, nil
 		})
 		if err != nil {
-			t.Fatalf("failed waiting for collectors to be updated: %s", err)
+			t.Fatalf("failed waiting for rule-evaluator to load rules: %s", err)
 		}
 
 		logs, err := kube.PodLogs(ctx, restConfig, pod.Namespace, pod.Name, configReloaderContainerName)
@@ -987,38 +999,6 @@ type writerFn func(p []byte) (n int, err error)
 
 func (w writerFn) Write(p []byte) (n int, err error) {
 	return w(p)
-}
-
-func isRuntimeInfoUpdatedSince(ctx context.Context, httpClient *http.Client, pod *corev1.Pod, port int32, since time.Time) (bool, error) {
-	runtimeInfo, err := getRuntimeInfo(ctx, httpClient, pod, port)
-	if err != nil {
-		return false, err
-	}
-	if since.After(runtimeInfo.LastConfigTime) {
-		return false, nil
-	}
-	if !runtimeInfo.ReloadConfigSuccess {
-		return false, fmt.Errorf("pod %s failed to reload config", pod.Name)
-	}
-
-	return true, nil
-}
-
-func getRuntimeInfo(ctx context.Context, httpClient *http.Client, pod *corev1.Pod, port int32) (*prometheus.RuntimeinfoResult, error) {
-	client, err := api.NewClient(api.Config{
-		Address: fmt.Sprintf("http://%s:%d", pod.Status.PodIP, port),
-		Client:  httpClient,
-	})
-	if err != nil {
-		return nil, err
-	}
-	v1api := prometheus.NewAPI(client)
-	runtimeInfo, err := v1api.Runtimeinfo(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return &runtimeInfo, nil
 }
 
 func getRules(ctx context.Context, httpClient *http.Client, address string, port int32) (*prometheus.RulesResult, error) {

@@ -205,24 +205,12 @@ func normalizeDeployments(opts *deployOptions, obj *appsv1.Deployment) (client.O
 		if opts.publicNamespace != "" {
 			container.Args = append(container.Args, fmt.Sprintf("--public-namespace=%s", opts.publicNamespace))
 		}
-	case operator.NameRuleEvaluator:
-		if !opts.disableGCM && opts.explicitCredentials == "" {
-			break
-		}
-		container, err := kube.DeploymentContainer(obj, operator.RuleEvaluatorContainerName)
-		if err != nil {
-			return nil, fmt.Errorf("unable to find rule-evaluator %q container: %w", operator.RuleEvaluatorContainerName, err)
-		}
 		if opts.disableGCM {
-			container.Args = append(container.Args, "--export.debug.disable-auth")
-			container.Args = append(container.Args, "--query.debug.disable-auth")
-			break
+			container.Args = append(container.Args, "--rules.debug.disable-auth")
 		}
-		if opts.explicitCredentials != "" {
-			container.Args = append(container.Args, "--export.credentials-file="+opts.explicitCredentials)
-			container.Args = append(container.Args, "--query.credentials-file="+opts.explicitCredentials)
-			break
-		}
+	case operator.NameRuleEvaluator:
+		// Thanos Ruler receives credentials via OperatorConfig.Rules.Credentials and
+		// disables GCM IAM auth via operator --rules.debug.disable-auth when disableGCM is set.
 	default:
 		return nil, fmt.Errorf("unhandled deployment: %q", obj.GetName())
 	}

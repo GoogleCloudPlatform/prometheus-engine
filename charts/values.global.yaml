@@ -34,8 +34,8 @@ images:
   operator:
     image: gke.gcr.io/prometheus-engine/operator
     tag: "v0.17.3-gke.0"
-  ruleEvaluator:
-    image: gke.gcr.io/prometheus-engine/rule-evaluator
+  thanos:
+    image: gke.gcr.io/prometheus-engine/thanos
     tag: "v0.17.3-gke.0"
   datasourceSyncer:
     image: gke.gcr.io/prometheus-engine/datasource-syncer
