@@ -154,6 +154,12 @@ func setupOperatorConfigControllers(op *Operator) error {
 				objFilterRuleEvaluator,
 				predicate.GenerationChangedPredicate{},
 			)).
+		// Detect and undo changes to the rule-evaluator configmap.
+		Watches(
+			&corev1.ConfigMap{},
+			enqueueConst(objRequest),
+			builder.WithPredicates(objFilterRuleEvaluator),
+		).
 		Watches(
 			&corev1.Service{},
 			enqueueConst(objRequest),
@@ -303,14 +309,26 @@ func (r *operatorConfigReconciler) ensureOperatorConfig(ctx context.Context, log
 	return config, nil
 }
 
-// ensureRuleEvaluatorConfig reconciles the Thanos Ruler ConfigMap for rule-evaluator.
+// ensureRuleEvaluatorConfig reconciles the Thanos Ruler ConfigMap for rule-evaluator,
+// skipping no-op updates so watching ConfigMap/rule-evaluator does not trigger reconcile loops.
 func (r *operatorConfigReconciler) ensureRuleEvaluatorConfig(ctx context.Context, cfg *corev1.ConfigMap) error {
-	// Upsert rule-evaluator config.
-	if err := r.client.Update(ctx, cfg); apierrors.IsNotFound(err) {
+	var existing corev1.ConfigMap
+	err := r.client.Get(ctx, client.ObjectKeyFromObject(cfg), &existing)
+	if apierrors.IsNotFound(err) {
 		if err := r.client.Create(ctx, cfg); err != nil {
 			return fmt.Errorf("create rule-evaluator config: %w", err)
 		}
-	} else if err != nil {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get rule-evaluator config: %w", err)
+	}
+	if maps.Equal(existing.Data, cfg.Data) && len(existing.BinaryData) == 0 {
+		return nil
+	}
+	existing.Data = cfg.Data
+	existing.BinaryData = nil
+	if err := r.client.Update(ctx, &existing); err != nil {
 		return fmt.Errorf("update rule-evaluator config: %w", err)
 	}
 	return nil
