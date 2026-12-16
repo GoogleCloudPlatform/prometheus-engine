@@ -207,7 +207,7 @@ audit_image() {
 
 	for exempt in "${NO_STARTUP_CHECK[@]}"; do
 		if [[ "${name}" == "${exempt}" ]]; then
-			echo "  SKIP: startup check: ${name} is not a service"
+			echo "  SKIP: startup check: ${name} is in NO_STARTUP_CHECK"
 			return
 		fi
 	done
