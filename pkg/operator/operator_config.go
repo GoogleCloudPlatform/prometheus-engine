@@ -624,6 +624,14 @@ func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Con
 	if evalContainer == nil {
 		return fmt.Errorf("rule-evaluator Deployment missing container %q", RuleEvaluatorContainerName)
 	}
+	// Skip mutating legacy rule-evaluator Deployments during rolling upgrades before the
+	// Deployment switches to Thanos Ruler ("rule" subcommand).
+	if len(evalContainer.Args) == 0 || evalContainer.Args[0] != "rule" {
+		logger.Info("rule-evaluator Deployment is not running Thanos Ruler yet; skipping flag reconciliation")
+		return nil
+	}
+
+	orig := deploy.DeepCopy()
 
 	queryProjectID, _, _ := resolveLabels(r.opts.ProjectID, r.opts.Location, r.opts.Cluster, spec.ExternalLabels)
 	if spec.QueryProjectID != "" {
@@ -649,8 +657,8 @@ func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Con
 	if !changed {
 		return nil
 	}
-	if err := r.client.Update(ctx, &deploy); err != nil {
-		return fmt.Errorf("update rule-evaluator Deployment: %w", err)
+	if err := r.client.Patch(ctx, &deploy, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("patch rule-evaluator Deployment: %w", err)
 	}
 	return nil
 }
