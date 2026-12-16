@@ -651,17 +651,19 @@ func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, 
 	}
 	// If the default Alertmanager exists, append it to the list of Alertmanagers.
 	var amSvc corev1.Service
-	if resourceErr := r.client.Get(ctx, amNamespacedName, &amSvc); resourceErr == nil {
-		// Alertmanager service should have one port defined, otherwise ignore.
-		if ports := amSvc.Spec.Ports; len(ports) > 0 {
-			port := ports[0].Port
-			configs = append(configs, thanosAlertmanagerConfig{
-				Scheme:          "http",
-				Timeout:         "10s",
-				APIVersion:      "v2",
-				StaticAddresses: []string{fmt.Sprintf("dns+%s.%s.svc:%d", amSvc.Name, amSvc.Namespace, port)},
-			})
+	if resourceErr := r.client.Get(ctx, amNamespacedName, &amSvc); resourceErr != nil {
+		if !apierrors.IsNotFound(resourceErr) {
+			return nil, nil, fmt.Errorf("get managed alertmanager service: %w", resourceErr)
 		}
+	} else if ports := amSvc.Spec.Ports; len(ports) > 0 {
+		// Alertmanager service should have one port defined, otherwise ignore.
+		port := ports[0].Port
+		configs = append(configs, thanosAlertmanagerConfig{
+			Scheme:          "http",
+			Timeout:         "10s",
+			APIVersion:      "v2",
+			StaticAddresses: []string{fmt.Sprintf("dns+%s.%s.svc:%d", amSvc.Name, amSvc.Namespace, port)},
+		})
 	}
 
 	for _, am := range spec.Alertmanagers {
