@@ -227,11 +227,26 @@ func (r *operatorConfigReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	r.warnVPAUnavailable(ctx, config)
 
-	// Ensure the rule-evaluator config and grab any to-be-mirrored
-	// secret data on the way.
-	configData, secretData, err := r.ensureRuleEvaluatorConfig(ctx, &config.Rules)
+	// Build the rule-evaluator config and collect any referenced secrets first.
+	ruleEvalCM, secretData, err := r.makeRuleEvaluatorConfig(ctx, &config.Rules)
 	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("make rule-evaluator configmap: %w", err)
+	}
+
+	// Mirror the fetched secret data before updating ConfigMap/rule-evaluator so
+	// generated configs never reference missing files under /etc/secrets.
+	secretRV, err := r.ensureRuleEvaluatorSecrets(ctx, secretData)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator secrets: %w", err)
+	}
+
+	if err := r.ensureRuleEvaluatorConfig(ctx, ruleEvalCM); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator config: %w", err)
+	}
+
+	// Ensure the rule-evaluator deployment flags and rollout hash.
+	if err := r.ensureRuleEvaluatorDeployment(ctx, &config.Rules, ruleEvalCM.Data, secretRV); err != nil {
+		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator deploy: %w", err)
 	}
 
 	// Ensure the alertmanager configuration is pulled from the spec.
@@ -241,18 +256,6 @@ func (r *operatorConfigReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	if err := r.ensureAlertmanagerStatefulSet(ctx, config.ManagedAlertmanager); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure alertmanager statefulset: %w", err)
-	}
-
-	// Mirror the fetched secret data to where the rule-evaluator can
-	// mount and access.
-	secretRV, err := r.ensureRuleEvaluatorSecrets(ctx, secretData)
-	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator secrets: %w", err)
-	}
-
-	// Ensure the rule-evaluator deployment flags and rollout hash.
-	if err := r.ensureRuleEvaluatorDeployment(ctx, &config.Rules, configData, secretRV); err != nil {
-		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator deploy: %w", err)
 	}
 
 	return reconcile.Result{}, nil
@@ -301,21 +304,16 @@ func (r *operatorConfigReconciler) ensureOperatorConfig(ctx context.Context, log
 }
 
 // ensureRuleEvaluatorConfig reconciles the Thanos Ruler ConfigMap for rule-evaluator.
-func (r *operatorConfigReconciler) ensureRuleEvaluatorConfig(ctx context.Context, spec *monitoringv1.RuleEvaluatorSpec) (map[string]string, map[string][]byte, error) {
-	cfg, secretData, err := r.makeRuleEvaluatorConfig(ctx, spec)
-	if err != nil {
-		return nil, nil, fmt.Errorf("make rule-evaluator configmap: %w", err)
-	}
-
+func (r *operatorConfigReconciler) ensureRuleEvaluatorConfig(ctx context.Context, cfg *corev1.ConfigMap) error {
 	// Upsert rule-evaluator config.
 	if err := r.client.Update(ctx, cfg); apierrors.IsNotFound(err) {
 		if err := r.client.Create(ctx, cfg); err != nil {
-			return nil, nil, fmt.Errorf("create rule-evaluator config: %w", err)
+			return fmt.Errorf("create rule-evaluator config: %w", err)
 		}
 	} else if err != nil {
-		return nil, nil, fmt.Errorf("update rule-evaluator config: %w", err)
+		return fmt.Errorf("update rule-evaluator config: %w", err)
 	}
-	return cfg.Data, secretData, nil
+	return nil
 }
 
 // makeRuleEvaluatorConfig creates the Thanos Ruler ConfigMap (query.yaml, remote-write.yaml,
