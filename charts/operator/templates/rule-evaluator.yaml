@@ -69,9 +69,6 @@ spec:
         - --remote-write.config-file=/prometheus/config/remote-write.yaml
         - --alertmanagers.config-file=/prometheus/config/alertmanagers.yaml
         - --enable-feature=metadata-wal-records,st-storage
-        - --restore-ignored-label=project_id
-        - --restore-ignored-label=location
-        - --restore-ignored-label=cluster
         - --log.format=json
         ports:
         - name: r-eval-metrics
