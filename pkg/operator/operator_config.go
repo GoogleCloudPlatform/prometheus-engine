@@ -639,7 +639,10 @@ func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Con
 		queryProjectID = spec.QueryProjectID
 	}
 
-	managedArgs := thanosRulerManagedArgs(spec.ExternalLabels, queryProjectID, spec.GeneratorURL)
+	managedArgs, err := thanosRulerManagedArgs(spec.ExternalLabels, queryProjectID, spec.GeneratorURL)
+	if err != nil {
+		return fmt.Errorf("build rule-evaluator args: %w", err)
+	}
 	mergedArgs := mergeThanosRulerArgs(evalContainer.Args, managedArgs)
 	configHash := ruleEvaluatorConfigHash(configData, secretResourceVersion)
 

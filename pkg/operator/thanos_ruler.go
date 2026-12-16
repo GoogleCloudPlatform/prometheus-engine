@@ -23,6 +23,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	prommodel "github.com/prometheus/common/model"
 )
 
 const (
@@ -124,17 +126,25 @@ func cloudConsoleAlertQueryTemplate(projectID string) string {
 	)
 }
 
+// escapeKubeContainerArg escapes Kubernetes $(VAR) env expansion syntax in container args.
+func escapeKubeContainerArg(s string) string {
+	return strings.ReplaceAll(s, "$(", "$$(")
+}
+
 // thanosRulerManagedArgs builds the operator-managed CLI flags for the Thanos Ruler container.
-func thanosRulerManagedArgs(externalLabels map[string]string, queryProjectID, generatorURL string) []string {
+func thanosRulerManagedArgs(externalLabels map[string]string, queryProjectID, generatorURL string) ([]string, error) {
 	var args []string
 	for _, k := range slices.Sorted(maps.Keys(externalLabels)) {
+		if !prommodel.UTF8Validation.IsValidLabelName(k) || strings.Contains(k, "=") {
+			return nil, fmt.Errorf("invalid external label name %q", k)
+		}
 		// Thanos --label uses strconv.Unquote on the value portion.
-		args = append(args, fmt.Sprintf("%s=%s=%s", thanosFlagLabel, k, strconv.Quote(externalLabels[k])))
+		args = append(args, fmt.Sprintf("%s=%s=%s", thanosFlagLabel, escapeKubeContainerArg(k), escapeKubeContainerArg(strconv.Quote(externalLabels[k]))))
 	}
 	trimmedGeneratorURL := strings.TrimRight(generatorURL, "/")
 	if trimmedGeneratorURL != "" && trimmedGeneratorURL != cloudConsoleMetricsExplorerURL {
 		args = append(args,
-			fmt.Sprintf("%s=%s", thanosFlagAlertQueryURL, trimmedGeneratorURL),
+			fmt.Sprintf("%s=%s", thanosFlagAlertQueryURL, escapeKubeContainerArg(trimmedGeneratorURL)),
 			fmt.Sprintf("%s=%s", thanosFlagAlertQueryTmpl, defaultAlertQueryTmpl),
 		)
 	} else {
@@ -143,7 +153,7 @@ func thanosRulerManagedArgs(externalLabels map[string]string, queryProjectID, ge
 			fmt.Sprintf("%s=%s", thanosFlagAlertQueryTmpl, cloudConsoleAlertQueryTemplate(queryProjectID)),
 		)
 	}
-	return args
+	return args, nil
 }
 
 // mergeThanosRulerArgs replaces operator-managed Thanos Ruler flags while preserving
