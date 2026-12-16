@@ -159,7 +159,7 @@ async function runTests() {
   const selfImages = [
     'gke.gcr.io/prometheus-engine/frontend',
     'gke-release/prometheus-engine/config-reloader',
-    'gcr.io/gke-release/prometheus-engine/rule-evaluator',
+    'gcr.io/gke-release/prometheus-engine/thanos',
   ];
   for (const img of selfImages) {
     for (const manager of ['dockerfile', 'custom.regex']) {
@@ -253,7 +253,7 @@ async function runTests() {
     ['gke.gcr.io/prometheus-engine/datasource-syncer', 'datasource-syncer image'],
     ['gke.gcr.io/prometheus-engine/alertmanager', 'alertmanager image'],
     ['gke-release/prometheus-engine/config-reloader', 'config-reloader image'],
-    ['gcr.io/gke-release/prometheus-engine/rule-evaluator', 'rule-evaluator image'],
+    ['gcr.io/gke-release/prometheus-engine/thanos', 'thanos image'],
   ];
   const longestEngineTag = 'v2.45.3-gmp.11-gke.10';
   for (const [img, expectedTopic] of engineTopicImages) {
@@ -843,7 +843,7 @@ async function runTests() {
       'gke.gcr.io/prometheus-engine/prometheus',
       'gke.gcr.io/prometheus-engine/config-reloader',
       'gke.gcr.io/prometheus-engine/operator',
-      'gke.gcr.io/prometheus-engine/rule-evaluator',
+      'gke.gcr.io/prometheus-engine/thanos',
       'gke.gcr.io/prometheus-engine/datasource-syncer',
     ];
 
