@@ -123,7 +123,7 @@ can be built via `make`:
 ```bash
 make operator
 make frontend
-make rule-evaluator
+make thanos
 make config-reloader
 make datasource-syncer
 NO_DOCKER=1 make gmp-migrate

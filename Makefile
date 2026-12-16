@@ -108,7 +108,11 @@ $(GOCMDS):   ## Build go binary from cmd/ (e.g. 'operator').
 	$(MAKE) bin-go BIN_GO_NAME="$@" BIN_GO_DIR="cmd"
 
 $(DOCKERCMDS): ## Build external container image from cmd/ (e.g. 'thanos').
+ifeq ($(NO_DOCKER), 1)
+	@echo "ERROR: $@ is a container-only target and does not support NO_DOCKER=1" >&2; exit 1
+else
 	$(MAKE) bin-go BIN_GO_NAME="$@" BIN_GO_DIR="cmd"
+endif
 
 $(GOINSTR):  ## Build go binary from examples/instrumentation/ (e.g. 'go-synthetic').
              ## The following env variables configure the build, and are mutually exclusive:

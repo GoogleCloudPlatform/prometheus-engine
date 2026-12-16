@@ -3,7 +3,7 @@
 This skill outlines how to build component binaries, build local Docker images, and submit images for cloud builds.
 
 ## Purpose
-Use this skill when you need to compile components (such as operator, config-reloader, rule-evaluator) or build container images for deployment.
+Use this skill when you need to compile components (such as operator, config-reloader, thanos) or build container images for deployment.
 
 ## Execution Options
 
@@ -12,7 +12,7 @@ Compiles all Go binaries natively:
 ```bash
 NO_DOCKER=1 make bin
 ```
-* **Compiles components**: `config-reloader`, `operator`, `rule-evaluator`, `go-synthetic`, `frontend`.
+* **Compiles components**: `config-reloader`, `operator`, `go-synthetic`, `frontend` (`thanos` is container-only and built via `make thanos`).
 * **Output directory**: Binaries are written to `./build/bin/`.
 * **Crypto settings**: Built with `CGO_ENABLED=0 GOFIPS140=latest`, so FIPS 140-3 mode is on by default as in the images, using the Go Cryptographic Module of the local toolchain. Only the Docker builds use the pinned module version (`GOFIPS140=v1.26.0-cd900eea`).
 
