@@ -65,7 +65,7 @@ fi
 
 # Images come from charts/values.global.yaml, so they are updated together with our manifests.
 DISTROLESS_IMAGE=gke.gcr.io/gke-distroless/bash:gke_distroless_20261124.00_p0
-PROMETHEUS_IMAGE=gke.gcr.io/prometheus-engine/prometheus:v3.13.0-gmp.4-gke.0@sha256:1c3afd8442cf961b4327e44c9de159e700ea42b2d28f7115e58a45406ed787a0
+PROMETHEUS_IMAGE=gke.gcr.io/prometheus-engine/prometheus:v3.13.0-gmp.5-gke.1@sha256:4f9d3e23083d64db94f829ab79d51bcfa9e20075baad7b89b6e6c408d0fa040c
 CONFIG_RELOADER_IMAGE=gke.gcr.io/prometheus-engine/config-reloader:v0.17.3-gke.0
 
 # Define the scrape configuration.
