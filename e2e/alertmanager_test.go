@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +43,95 @@ func TestAlertmanager(t *testing.T) {
 
 	t.Run("alertmanager-deployed", testAlertmanagerDeployed(ctx, kubeClient))
 	t.Run("alertmanager-operatorconfig", testAlertmanagerOperatorConfig(ctx, kubeClient))
+	t.Run("alertmanager-storage", testAlertmanagerStorage(ctx, kubeClient))
+}
+
+// testAlertmanagerStorage exercises managedAlertmanager.storage against a real
+// cluster. The unit tests run on a fake client, which bypasses RBAC and the
+// cache's namespace scoping, so only this covers the operator actually being
+// allowed to create the claim and patch the StatefulSet.
+func testAlertmanagerStorage(ctx context.Context, kubeClient client.Client) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Log("checking alertmanager persistent storage")
+
+		config := monitoringv1.OperatorConfig{
+			Name:      operator.NameOperatorConfig,
+			Namespace: operator.DefaultPublicNamespace,
+		}
+		if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&config), &config); err != nil {
+			t.Fatalf("get operatorconfig: %s", err)
+		}
+		if config.ManagedAlertmanager == nil {
+			config.ManagedAlertmanager = &monitoringv1.ManagedAlertmanagerSpec{}
+		}
+		config.ManagedAlertmanager.Storage = &monitoringv1.AlertmanagerStorageSpec{
+			VolumeClaim: monitoringv1.EmbeddedPersistentVolumeClaim{
+				EmbeddedObjectMetadata: monitoringv1.EmbeddedObjectMetadata{
+					Labels: map[string]string{"e2e": "alertmanager-storage"},
+				},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceStorage: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+		}
+		if err := kubeClient.Update(ctx, &config); err != nil {
+			t.Fatalf("update operatorconfig: %s", err)
+		}
+
+		err := wait.PollUntilContextCancel(ctx, pollDuration, false, func(ctx context.Context) (bool, error) {
+			pvc := corev1.PersistentVolumeClaim{
+				Name:      operator.AlertmanagerDataVolumeName,
+				Namespace: operator.DefaultOperatorNamespace,
+			}
+			if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&pvc), &pvc); err != nil {
+				if apierrors.IsNotFound(err) {
+					return false, nil
+				}
+				return false, fmt.Errorf("getting alertmanager PVC failed: %w", err)
+			}
+			if got := pvc.Labels["e2e"]; got != "alertmanager-storage" {
+				return false, fmt.Errorf("unexpected PVC labels: %v", pvc.Labels)
+			}
+
+			ss := appsv1.StatefulSet{
+				Name:      operator.NameAlertmanager,
+				Namespace: operator.DefaultOperatorNamespace,
+			}
+			if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(&ss), &ss); err != nil {
+				if apierrors.IsNotFound(err) {
+					return false, nil
+				}
+				return false, fmt.Errorf("getting alertmanager StatefulSet failed: %w", err)
+			}
+
+			// The config volume must still be there: a non-strategic patch
+			// would have replaced the whole list.
+			var sawConfig, sawClaim bool
+			for _, v := range ss.Spec.Template.Spec.Volumes {
+				switch {
+				case v.Name == operator.AlertmanagerDataVolumeName:
+					if v.PersistentVolumeClaim == nil ||
+						v.PersistentVolumeClaim.ClaimName != operator.AlertmanagerDataVolumeName {
+						return false, nil
+					}
+					sawClaim = true
+				case v.Secret != nil:
+					sawConfig = true
+				}
+			}
+			if !sawConfig {
+				return false, errors.New("sibling config volume was dropped from the pod template")
+			}
+			return sawClaim, nil
+		})
+		if err != nil {
+			t.Fatalf("waiting for alertmanager persistent storage failed: %s", err)
+		}
+	}
 }
 
 func testAlertmanagerDeployed(ctx context.Context, kubeClient client.Client) func(*testing.T) {

@@ -90,6 +90,15 @@ rules:
   resourceNames: ["rule-evaluator"]
   verbs: ["get", "patch", "update"]
 - resources:
+  - persistentvolumeclaims
+  apiGroups: [""]
+  verbs: ["create"]
+- resources:
+  - persistentvolumeclaims
+  apiGroups: [""]
+  resourceNames: ["alertmanager-data"]
+  verbs: ["get", "list", "watch", "patch"]
+- resources:
   - services
   apiGroups: [""]
   resourceNames: ["alertmanager"]
@@ -98,7 +107,7 @@ rules:
   - statefulsets
   apiGroups: ["apps"]
   resourceNames: ["alertmanager"]
-  verbs: ["get", "list", "watch"]
+  verbs: ["get", "list", "watch", "patch"]
 - resources:
   - statefulsets/scale
   apiGroups: ["apps"]

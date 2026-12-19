@@ -17,6 +17,7 @@ package operator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -30,9 +31,11 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v4"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -675,5 +678,294 @@ func TestOperatorConfigReconcileVPAUnavailable(t *testing.T) {
 		sysCount, pubCount := reconcileAndCount(t, reconciler, fakeClock, kubeClient)
 		require.Equal(t, 0, sysCount)
 		require.Equal(t, 0, pubCount)
+	})
+}
+
+func TestEnsureAlertmanagerStatefulSet_Storage(t *testing.T) {
+	operatorOpts := Options{
+		ProjectID:         "test-project",
+		Location:          "us-central1-c",
+		Cluster:           "test-cluster",
+		PublicNamespace:   DefaultPublicNamespace,
+		OperatorNamespace: DefaultOperatorNamespace,
+	}
+
+	newSset := func() *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			Namespace: DefaultOperatorNamespace,
+			Name:      NameAlertmanager,
+			Spec: appsv1.StatefulSetSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Volumes: []corev1.Volume{
+							// Sibling volume from the shipped manifest. It
+							// must survive every swap of the data volume.
+							{
+								Name:   "alertmanager-config",
+								Secret: &corev1.SecretVolumeSource{SecretName: AlertmanagerSecretName},
+							},
+							{
+								Name:     AlertmanagerDataVolumeName,
+								EmptyDir: &corev1.EmptyDirVolumeSource{},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// dataVolume looks the data volume up by name and asserts the sibling
+	// volumes were not disturbed, so a patch that replaces the whole list
+	// fails here rather than silently dropping the config volume.
+	dataVolume := func(t *testing.T, sset *appsv1.StatefulSet) corev1.Volume {
+		t.Helper()
+		names := make([]string, 0, len(sset.Spec.Template.Spec.Volumes))
+		for _, v := range sset.Spec.Template.Spec.Volumes {
+			names = append(names, v.Name)
+		}
+		require.Equal(t, []string{"alertmanager-config", AlertmanagerDataVolumeName}, names,
+			"sibling volumes must survive the data volume swap")
+		return sset.Spec.Template.Spec.Volumes[1]
+	}
+
+	storageGB := func(gb int) corev1.PersistentVolumeClaimSpec {
+		return corev1.PersistentVolumeClaimSpec{
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse(fmt.Sprintf("%dGi", gb)),
+				},
+			},
+		}
+	}
+
+	t.Run("nil storage leaves emptyDir intact", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		kubeClient := newFakeClientBuilder().WithObjects(sset).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, &monitoringv1.ManagedAlertmanagerSpec{}))
+
+		var got appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &got))
+		vol := dataVolume(t, &got)
+		require.NotNil(t, vol.EmptyDir, "emptyDir volume must be preserved when no storage spec is set")
+		require.Nil(t, vol.PersistentVolumeClaim)
+
+		// No PVC should have been created.
+		var pvc corev1.PersistentVolumeClaim
+		err := kubeClient.Get(ctx, client.ObjectKey{Namespace: DefaultOperatorNamespace, Name: AlertmanagerDataVolumeName}, &pvc)
+		require.True(t, apierrors.IsNotFound(err), "PVC must not exist when storage is unset; got err=%v", err)
+	})
+
+	t.Run("storage set provisions PVC and swaps volume to PVC reference", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		kubeClient := newFakeClientBuilder().WithObjects(sset).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		spec := &monitoringv1.ManagedAlertmanagerSpec{
+			Storage: &monitoringv1.AlertmanagerStorageSpec{
+				VolumeClaim: monitoringv1.EmbeddedPersistentVolumeClaim{
+					EmbeddedObjectMetadata: monitoringv1.EmbeddedObjectMetadata{
+						Labels:      map[string]string{"team": "platform"},
+						Annotations: map[string]string{"backup.example.com/enabled": "true"},
+					},
+					Spec: storageGB(5),
+				},
+			},
+		}
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, spec))
+
+		var pvc corev1.PersistentVolumeClaim
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: DefaultOperatorNamespace, Name: AlertmanagerDataVolumeName}, &pvc))
+		require.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, pvc.Spec.AccessModes, "access mode must default to ReadWriteOnce when caller omits it")
+		require.Equal(t, "5Gi", pvc.Spec.Resources.Requests.Storage().String())
+		require.Equal(t, "platform", pvc.Labels["team"])
+		require.Equal(t, NameAlertmanager, pvc.Labels[LabelAppName], "operator-owned label must be set")
+		require.Equal(t, "true", pvc.Annotations["backup.example.com/enabled"])
+
+		var got appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &got))
+		vol := dataVolume(t, &got)
+		require.NotNil(t, vol.PersistentVolumeClaim, "data volume must now reference the PVC")
+		require.Equal(t, AlertmanagerDataVolumeName, vol.PersistentVolumeClaim.ClaimName)
+		require.Nil(t, vol.EmptyDir)
+	})
+
+	t.Run("expanding storage request patches the PVC", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		// Pre-bind PVC at 5Gi to simulate a steady-state cluster.
+		existingPVC := &corev1.PersistentVolumeClaim{
+			Namespace: DefaultOperatorNamespace,
+			Name:      AlertmanagerDataVolumeName,
+			Spec:      storageGB(5),
+		}
+		existingPVC.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		kubeClient := newFakeClientBuilder().WithObjects(sset, existingPVC).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		spec := &monitoringv1.ManagedAlertmanagerSpec{
+			Storage: &monitoringv1.AlertmanagerStorageSpec{
+				VolumeClaim: monitoringv1.EmbeddedPersistentVolumeClaim{Spec: storageGB(10)},
+			},
+		}
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, spec))
+
+		var pvc corev1.PersistentVolumeClaim
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: DefaultOperatorNamespace, Name: AlertmanagerDataVolumeName}, &pvc))
+		require.Equal(t, "10Gi", pvc.Spec.Resources.Requests.Storage().String(), "PVC must be expanded to match requested size")
+	})
+
+	t.Run("shrink request is ignored", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		existingPVC := &corev1.PersistentVolumeClaim{
+			Namespace: DefaultOperatorNamespace,
+			Name:      AlertmanagerDataVolumeName,
+			Spec:      storageGB(10),
+		}
+		existingPVC.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		kubeClient := newFakeClientBuilder().WithObjects(sset, existingPVC).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		spec := &monitoringv1.ManagedAlertmanagerSpec{
+			Storage: &monitoringv1.AlertmanagerStorageSpec{
+				VolumeClaim: monitoringv1.EmbeddedPersistentVolumeClaim{Spec: storageGB(2)},
+			},
+		}
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, spec))
+
+		var pvc corev1.PersistentVolumeClaim
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: DefaultOperatorNamespace, Name: AlertmanagerDataVolumeName}, &pvc))
+		require.Equal(t, "10Gi", pvc.Spec.Resources.Requests.Storage().String(), "PVC must not shrink; Kubernetes does not allow this")
+	})
+
+	t.Run("removing storage spec falls back to emptyDir and leaves PVC in place", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		sset.Spec.Template.Spec.Volumes[1] = corev1.Volume{
+			Name:                  AlertmanagerDataVolumeName,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: AlertmanagerDataVolumeName},
+		}
+		existingPVC := &corev1.PersistentVolumeClaim{
+			Namespace: DefaultOperatorNamespace,
+			Name:      AlertmanagerDataVolumeName,
+			Spec:      storageGB(5),
+		}
+		kubeClient := newFakeClientBuilder().WithObjects(sset, existingPVC).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, &monitoringv1.ManagedAlertmanagerSpec{}))
+
+		var got appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &got))
+		require.NotNil(t, dataVolume(t, &got).EmptyDir, "removing storage spec must restore emptyDir")
+
+		var pvc corev1.PersistentVolumeClaim
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: DefaultOperatorNamespace, Name: AlertmanagerDataVolumeName}, &pvc), "PVC must remain so silences survive accidental config removal")
+	})
+
+	t.Run("steady state does not rewrite the StatefulSet", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		sset.Spec.Template.Spec.Volumes[1] = corev1.Volume{
+			Name:                  AlertmanagerDataVolumeName,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: AlertmanagerDataVolumeName},
+		}
+		existingPVC := &corev1.PersistentVolumeClaim{
+			Namespace: DefaultOperatorNamespace,
+			Name:      AlertmanagerDataVolumeName,
+			Labels:    map[string]string{LabelAppName: NameAlertmanager},
+			Spec:      storageGB(5),
+		}
+		kubeClient := newFakeClientBuilder().WithObjects(sset, existingPVC).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		var before appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &before))
+
+		spec := &monitoringv1.ManagedAlertmanagerSpec{
+			Storage: &monitoringv1.AlertmanagerStorageSpec{
+				VolumeClaim: monitoringv1.EmbeddedPersistentVolumeClaim{Spec: storageGB(5)},
+			},
+		}
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, spec))
+
+		var after appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &after))
+		require.Equal(t, before.ResourceVersion, after.ResourceVersion,
+			"a no-op reconciliation must not write to the StatefulSet")
+	})
+
+	t.Run("operator labels win over conflicting user labels on creation", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		kubeClient := newFakeClientBuilder().WithObjects(sset).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		spec := &monitoringv1.ManagedAlertmanagerSpec{
+			Storage: &monitoringv1.AlertmanagerStorageSpec{
+				VolumeClaim: monitoringv1.EmbeddedPersistentVolumeClaim{
+					EmbeddedObjectMetadata: monitoringv1.EmbeddedObjectMetadata{
+						Labels: map[string]string{LabelAppName: "hijacked", "team": "platform"},
+					},
+					Spec: storageGB(5),
+				},
+			},
+		}
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, spec))
+
+		var pvc corev1.PersistentVolumeClaim
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: DefaultOperatorNamespace, Name: AlertmanagerDataVolumeName}, &pvc))
+		require.Equal(t, NameAlertmanager, pvc.Labels[LabelAppName],
+			"a user-supplied app.kubernetes.io/name must not override the operator's")
+		require.Equal(t, "platform", pvc.Labels["team"], "non-conflicting user labels must survive")
+	})
+
+	t.Run("self-managed emptyDir settings are left alone", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		sizeLimit := resource.MustParse("2Gi")
+		sset.Spec.Template.Spec.Volumes[1] = corev1.Volume{
+			Name: AlertmanagerDataVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{
+				Medium:    corev1.StorageMediumMemory,
+				SizeLimit: &sizeLimit,
+			},
+		}
+		kubeClient := newFakeClientBuilder().WithObjects(sset).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, &monitoringv1.ManagedAlertmanagerSpec{}))
+
+		var got appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &got))
+		vol := dataVolume(t, &got)
+		require.NotNil(t, vol.EmptyDir)
+		require.Equal(t, corev1.StorageMediumMemory, vol.EmptyDir.Medium,
+			"a self-managed emptyDir medium must not be reverted")
+		require.Equal(t, "2Gi", vol.EmptyDir.SizeLimit.String(),
+			"a self-managed emptyDir sizeLimit must not be reverted")
+	})
+
+	t.Run("nil ManagedAlertmanager still reverts an operator-owned claim", func(t *testing.T) {
+		ctx := t.Context()
+		sset := newSset()
+		sset.Spec.Template.Spec.Volumes[1] = corev1.Volume{
+			Name:                  AlertmanagerDataVolumeName,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: AlertmanagerDataVolumeName},
+		}
+		kubeClient := newFakeClientBuilder().WithObjects(sset).Build()
+		reconciler := newOperatorConfigReconciler(kubeClient, operatorOpts, false)
+
+		require.NoError(t, reconciler.ensureAlertmanagerStatefulSet(ctx, nil))
+
+		var got appsv1.StatefulSet
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(sset), &got))
+		require.NotNil(t, dataVolume(t, &got).EmptyDir,
+			"deleting the OperatorConfig must restore emptyDir, not strand the claim")
 	})
 }

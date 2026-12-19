@@ -60,6 +60,36 @@ _Appears in:_
 | `timeout` _string_ | Timeout is a per-target Alertmanager timeout when pushing alerts. |  | Format: duration <br /> |
 
 
+#### AlertmanagerStorageSpec
+
+
+
+AlertmanagerStorageSpec configures persistent storage for the managed
+Alertmanager. The operator provisions a single PersistentVolumeClaim named
+"alertmanager-data" in the operator namespace using the supplied spec and
+mounts it at the Alertmanager data path. The managed Alertmanager runs with
+a single replica, so a ReadWriteOnce access mode is sufficient; multi-replica
+support would require migrating to volumeClaimTemplates and is out of scope
+here.
+
+Changing this spec after creation triggers a rolling restart of the
+Alertmanager StatefulSet. Most PersistentVolumeClaim fields are immutable
+once the claim is bound — only `resources.requests.storage` can be
+expanded (and only if the StorageClass allows volume expansion). The
+operator logs and ignores shrink requests and other mutations to
+immutable fields; the existing PVC must be deleted manually to fully
+reset (silences will be lost).
+
+
+
+_Appears in:_
+- [ManagedAlertmanagerSpec](#managedalertmanagerspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `volumeClaim` _[EmbeddedPersistentVolumeClaim](#embeddedpersistentvolumeclaim)_ | VolumeClaim describes the desired PersistentVolumeClaim. The<br />embedded structure exposes both `metadata` (so callers can attach<br />labels and annotations, e.g. for volume-snapshot tooling) and `spec`<br />(so every Kubernetes PVC field — accessModes, storageClassName,<br />resources, selector, volumeMode, dataSource, dataSourceRef — is<br />configurable). The operator overwrites the claim's name and<br />namespace; everything else is taken from the caller-provided spec<br />modulo Kubernetes-enforced immutability. |  |  |
+
+
 #### Auth
 
 
@@ -303,6 +333,50 @@ _Appears in:_
 | `compression` _[CompressionType](#compressiontype)_ | Compression enables compression of the config data propagated by the operator to collectors<br />and the rule-evaluator. It is recommended to use the gzip option when using a large number of<br />ClusterPodMonitoring, PodMonitoring, GlobalRules, ClusterRules, and/or Rules. |  | Enum: [none gzip] <br /> |
 
 
+#### EmbeddedObjectMetadata
+
+
+
+EmbeddedObjectMetadata is a subset of metav1.ObjectMeta containing only
+the fields that make sense to set on an operator-managed child resource.
+Setting `name` or `namespace` here has no effect — the operator owns
+those.
+
+
+
+_Appears in:_
+- [EmbeddedPersistentVolumeClaim](#embeddedpersistentvolumeclaim)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `labels` _object (keys:string, values:string)_ | Labels applied to the generated resource. Merged with the<br />operator's default labels; on conflict the operator's value wins. |  | Optional: \{\} <br /> |
+| `annotations` _object (keys:string, values:string)_ | Annotations applied to the generated resource. Useful for<br />integrations such as VolumeSnapshot controllers or storage-class<br />provisioners that read annotations from the claim. |  | Optional: \{\} <br /> |
+
+
+#### EmbeddedPersistentVolumeClaim
+
+
+
+EmbeddedPersistentVolumeClaim is a PersistentVolumeClaim definition
+embedded directly in a parent resource's spec. It mirrors prometheus-
+operator's type of the same name so user-facing YAML feels familiar.
+
+Only ObjectMeta fields that customise the claim itself (labels and
+annotations) are honoured; name and namespace are owned by the operator.
+Finalizers are deliberately not exposed, so a gmp-public editor cannot
+block deletion of a claim in gmp-system.
+
+
+
+_Appears in:_
+- [AlertmanagerStorageSpec](#alertmanagerstoragespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `metadata` _[EmbeddedObjectMetadata](#embeddedobjectmetadata) array_ | EmbeddedObjectMetadata contains labels and annotations applied to the<br />generated PersistentVolumeClaim. Other ObjectMeta fields are ignored. |  | Optional: \{\} <br /> |
+| `spec` _[PersistentVolumeClaimSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#persistentvolumeclaimspec-v1-core)_ | Spec defines the desired characteristics of the volume. At minimum,<br />`resources.requests.storage` must be set. See the Kubernetes<br />PersistentVolumeClaim documentation for the full field reference:<br />https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.30/#persistentvolumeclaimspec-v1-core<br />The rules below are enforced by the API server rather than at<br />reconcile time: a claim the operator cannot create would otherwise<br />fail mid-Reconcile, before the rule-evaluator secrets are written,<br />taking rule evaluation down with Alertmanager. |  |  |
+
+
 #### ExportFilters
 
 
@@ -430,6 +504,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `configSecret` _[SecretKeySelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#secretkeyselector-v1-core)_ | ConfigSecret refers to the name of a single-key Secret in the public namespace that<br />holds the managed Alertmanager config file. | \{ key:alertmanager.yaml name:alertmanager \} |  |
 | `externalURL` _string_ | ExternalURL is the URL under which Alertmanager is externally reachable (for example, if<br />Alertmanager is served via a reverse proxy). Used for generating relative and absolute<br />links back to Alertmanager itself. If the URL has a path portion, it will be used to<br />prefix all HTTP endpoints served by Alertmanager, otherwise relevant URL components will<br />be derived automatically.<br />If no URL is provided, Alertmanager will point to the Google Cloud Metric Explorer page. |  | Format: uri <br /> |
+| `storage` _[AlertmanagerStorageSpec](#alertmanagerstoragespec)_ | Storage opts the managed Alertmanager into a PersistentVolumeClaim-backed<br />data directory. When unset, Alertmanager uses an ephemeral emptyDir volume<br />and all silences, notification log entries, and inhibitions are lost on<br />pod restart. When set, the operator creates a PVC in the operator<br />namespace and mounts it at the Alertmanager data path so this state<br />survives pod churn.<br />See https://github.com/GoogleCloudPlatform/prometheus-engine/issues/685. |  |  |
 
 
 #### MonitoringCondition
