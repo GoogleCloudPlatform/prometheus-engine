@@ -119,6 +119,9 @@ type Options struct {
 	TargetPollConcurrency uint16
 	// The HTTP client to use when targeting collector endpoints.
 	CollectorHTTPClient *http.Client
+	// DisableRuleEvaluatorGCMAuth omits google_iam auth from generated Thanos Ruler
+	// query and remote_write configs (for local testing without GCP credentials).
+	DisableRuleEvaluatorGCMAuth bool
 }
 
 func (o *Options) defaultAndValidate(_ logr.Logger) error {

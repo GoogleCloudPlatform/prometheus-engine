@@ -15,27 +15,21 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"path"
+	"slices"
 	"strings"
-
-	gcmconfig "github.com/prometheus/prometheus/google/config"
 
 	monitoringv1 "github.com/GoogleCloudPlatform/prometheus-engine/pkg/operator/apis/monitoring/v1"
 	"github.com/go-logr/logr"
 	alertmanagerconfig "github.com/prometheus/alertmanager/config"
-	promcommonconfig "github.com/prometheus/common/config"
 	prommodel "github.com/prometheus/common/model"
-	promforkconfig "github.com/prometheus/prometheus/config"
-	"github.com/prometheus/prometheus/discovery"
-	discoverykube "github.com/prometheus/prometheus/discovery/kubernetes"
-	"github.com/prometheus/prometheus/discovery/targetgroup"
 	"github.com/prometheus/prometheus/google/export"
-	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/model/relabel"
 	"go.yaml.in/yaml/v4"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -139,6 +133,11 @@ func setupOperatorConfigControllers(op *Operator) error {
 		namespace: op.opts.OperatorNamespace,
 		name:      AlertmanagerSecretName,
 	}
+	// Managed Alertmanager service filter.
+	objFilterAlertManagerService := namespacedNamePredicate{
+		namespace: op.opts.OperatorNamespace,
+		name:      NameAlertmanager,
+	}
 
 	// Reconcile operator-managed resources.
 	err := ctrl.NewControllerManagedBy(op.manager).
@@ -156,6 +155,17 @@ func setupOperatorConfigControllers(op *Operator) error {
 				objFilterRuleEvaluator,
 				predicate.GenerationChangedPredicate{},
 			)).
+		// Detect and undo changes to the rule-evaluator configmap.
+		Watches(
+			&corev1.ConfigMap{},
+			enqueueConst(objRequest),
+			builder.WithPredicates(objFilterRuleEvaluator),
+		).
+		Watches(
+			&corev1.Service{},
+			enqueueConst(objRequest),
+			builder.WithPredicates(objFilterAlertManagerService),
+		).
 		Watches(
 			&corev1.Secret{},
 			enqueueConst(objRequest),
@@ -224,11 +234,26 @@ func (r *operatorConfigReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	r.warnVPAUnavailable(ctx, config)
 
-	// Ensure the rule-evaluator config and grab any to-be-mirrored
-	// secret data on the way.
-	secretData, err := r.ensureRuleEvaluatorConfig(ctx, &config.Rules)
+	// Build the rule-evaluator config and collect any referenced secrets first.
+	ruleEvalCM, secretData, err := r.makeRuleEvaluatorConfig(ctx, &config.Rules)
 	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("make rule-evaluator configmap: %w", err)
+	}
+
+	// Mirror the fetched secret data before updating ConfigMap/rule-evaluator so
+	// generated configs never reference missing files under /etc/secrets.
+	secretRV, err := r.ensureRuleEvaluatorSecrets(ctx, secretData)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator secrets: %w", err)
+	}
+
+	if err := r.ensureRuleEvaluatorConfig(ctx, ruleEvalCM); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator config: %w", err)
+	}
+
+	// Ensure the rule-evaluator deployment flags and rollout hash.
+	if err := r.ensureRuleEvaluatorDeployment(ctx, &config.Rules, ruleEvalCM.Data, secretRV); err != nil {
+		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator deploy: %w", err)
 	}
 
 	// Ensure the alertmanager configuration is pulled from the spec.
@@ -238,17 +263,6 @@ func (r *operatorConfigReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	if err := r.ensureAlertmanagerStatefulSet(ctx, config.ManagedAlertmanager); err != nil {
 		return reconcile.Result{}, fmt.Errorf("ensure alertmanager statefulset: %w", err)
-	}
-
-	// Mirror the fetched secret data to where the rule-evaluator can
-	// mount and access.
-	if err := r.ensureRuleEvaluatorSecrets(ctx, secretData); err != nil {
-		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator secrets: %w", err)
-	}
-
-	// Ensure the rule-evaluator deployment and volume mounts.
-	if err := r.ensureRuleEvaluatorDeployment(ctx); err != nil {
-		return reconcile.Result{}, fmt.Errorf("ensure rule-evaluator deploy: %w", err)
 	}
 
 	return reconcile.Result{}, nil
@@ -296,32 +310,40 @@ func (r *operatorConfigReconciler) ensureOperatorConfig(ctx context.Context, log
 	return config, nil
 }
 
-// ensureRuleEvaluatorConfig reconciles the config for rule-evaluator.
-func (r *operatorConfigReconciler) ensureRuleEvaluatorConfig(ctx context.Context, spec *monitoringv1.RuleEvaluatorSpec) (map[string][]byte, error) {
-	cfg, secretData, err := r.makeRuleEvaluatorConfig(ctx, spec)
-	if err != nil {
-		return nil, fmt.Errorf("make rule-evaluator configmap: %w", err)
-	}
-
-	// Upsert rule-evaluator config.
-	if err := r.client.Update(ctx, cfg); apierrors.IsNotFound(err) {
+// ensureRuleEvaluatorConfig reconciles the Thanos Ruler ConfigMap for rule-evaluator,
+// skipping no-op updates so watching ConfigMap/rule-evaluator does not trigger reconcile loops.
+func (r *operatorConfigReconciler) ensureRuleEvaluatorConfig(ctx context.Context, cfg *corev1.ConfigMap) error {
+	var existing corev1.ConfigMap
+	err := r.client.Get(ctx, client.ObjectKeyFromObject(cfg), &existing)
+	if apierrors.IsNotFound(err) {
 		if err := r.client.Create(ctx, cfg); err != nil {
-			return nil, fmt.Errorf("create rule-evaluator config: %w", err)
+			return fmt.Errorf("create rule-evaluator config: %w", err)
 		}
-	} else if err != nil {
-		return nil, fmt.Errorf("update rule-evaluator config: %w", err)
+		return nil
 	}
-	return secretData, nil
+	if err != nil {
+		return fmt.Errorf("get rule-evaluator config: %w", err)
+	}
+	if maps.Equal(existing.Data, cfg.Data) && len(existing.BinaryData) == 0 {
+		return nil
+	}
+	existing.Data = cfg.Data
+	existing.BinaryData = nil
+	if err := r.client.Update(ctx, &existing); err != nil {
+		return fmt.Errorf("update rule-evaluator config: %w", err)
+	}
+	return nil
 }
 
-// makeRuleEvaluatorConfig creates the config for rule-evaluator.
-// This is stored as a Secret rather than a ConfigMap as it could contain
-// sensitive configuration information.
+// makeRuleEvaluatorConfig creates the Thanos Ruler ConfigMap (query.yaml, remote-write.yaml,
+// and alertmanagers.yaml) and collects any referenced Secret data to mirror into gmp-system.
 func (r *operatorConfigReconciler) makeRuleEvaluatorConfig(ctx context.Context, spec *monitoringv1.RuleEvaluatorSpec) (*corev1.ConfigMap, map[string][]byte, error) {
 	amConfigs, secretData, err := r.makeAlertmanagerConfigs(ctx, &spec.Alerting)
 	if err != nil {
 		return nil, nil, fmt.Errorf("make alertmanager config: %w", err)
 	}
+
+	var credentialsFile string
 	if spec.Credentials != nil {
 		p := pathForSelector(r.opts.PublicNamespace, &monitoringv1.SecretOrConfigMap{Secret: spec.Credentials})
 		b, err := getSecretKeyBytes(ctx, r.client, r.opts.PublicNamespace, spec.Credentials)
@@ -329,72 +351,115 @@ func (r *operatorConfigReconciler) makeRuleEvaluatorConfig(ctx context.Context, 
 			return nil, nil, fmt.Errorf("get service account credentials: %w", err)
 		}
 		secretData[p] = b
+		credentialsFile = path.Join(secretsDir, p)
 	}
 
-	// If no explicit project ID is set, use the one provided to the operator.
-	// On GKE the rule-evaluator can also auto-detect the cluster's project
-	// but this won't work in other Kubernetes environments.
-	queryProjectID, _, _ := resolveLabels(r.opts.ProjectID, r.opts.Location, r.opts.Cluster, spec.ExternalLabels)
+	exportProjectID, _, _ := resolveLabels(r.opts.ProjectID, r.opts.Location, r.opts.Cluster, spec.ExternalLabels)
+	queryProjectID := exportProjectID
 	if spec.QueryProjectID != "" {
 		queryProjectID = spec.QueryProjectID
 	}
 
-	cfg := promforkconfig.Config{
-		GlobalConfig: promforkconfig.GlobalConfig{
-			ExternalLabels: labels.FromMap(spec.ExternalLabels),
-		},
-		AlertingConfig: promforkconfig.AlertingConfig{
-			AlertmanagerConfigs: amConfigs,
-		},
-		RuleFiles: []string{path.Join(rulesDir, "*.yaml")},
-		GoogleCloud: gcmconfig.GoogleCloudConfig{
-			Query: gcmconfig.GoogleCloudQueryConfig{
-				ProjectID:    queryProjectID,
-				GeneratorURL: spec.GeneratorURL,
-			},
-		},
-	}
-	if spec.Credentials != nil {
-		credentialsFile := path.Join(secretsDir, pathForSelector(r.opts.PublicNamespace, &monitoringv1.SecretOrConfigMap{Secret: spec.Credentials}))
-		cfg.GoogleCloud.Query.CredentialsFile = credentialsFile
-		cfg.GoogleCloud.Export.CredentialsFile = credentialsFile
+	var googleIAM *thanosGoogleIAMCfg
+	if !r.opts.DisableRuleEvaluatorGCMAuth {
+		googleIAM = &thanosGoogleIAMCfg{CredentialsFile: credentialsFile}
 	}
 
-	cfgEncoded, err := yaml.Marshal(cfg)
+	queryCfg := []thanosQueryConfig{
+		{
+			Scheme:          "https",
+			PathPrefix:      fmt.Sprintf("/v1/projects/%s/location/global/prometheus", url.PathEscape(queryProjectID)),
+			StaticAddresses: []string{gcmHost},
+		},
+	}
+	if googleIAM != nil {
+		queryCfg[0].HTTPConfig = &thanosHTTPClientCfg{GoogleIAM: googleIAM}
+	}
+	queryEncoded, err := yaml.Marshal(queryCfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshal Prometheus config for rule-evalutor needs: %w", err)
+		return nil, nil, fmt.Errorf("marshal Thanos Ruler query config: %w", err)
 	}
 
-	// Create rule-evaluator Secret.
+	rwEntry := thanosRemoteWriteConfig{
+		Name:                 "google_cloud",
+		URL:                  gcmRemoteWriteV2URL,
+		ProtobufMessage:      gcmRW2ProtobufMessage,
+		Mode:                 gcmRW2ModeStatelessST,
+		SendNativeHistograms: true,
+		QueueConfig: &thanosRemoteWriteQueueCfg{
+			MaxSamplesPerSend: gcmRW2MaxSamplesPerSend,
+			RetryOnHTTP429:    true,
+		},
+		GoogleIAM: googleIAM,
+	}
+	if exportProjectID != "" {
+		rwEntry.Headers = map[string]string{"X-Goog-User-Project": exportProjectID}
+	}
+	rwEncoded, err := yaml.Marshal(thanosRemoteWriteFile{
+		RemoteWrite: []thanosRemoteWriteConfig{rwEntry},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal Thanos Ruler remote_write config: %w", err)
+	}
+
+	amEncoded, err := yaml.Marshal(thanosAlertingConfig{
+		Alertmanagers: amConfigs,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal Thanos Ruler alertmanagers config: %w", err)
+	}
+
 	cm := &corev1.ConfigMap{
 		Name:      NameRuleEvaluator,
 		Namespace: r.opts.OperatorNamespace,
 		Data: map[string]string{
-			configFilename: string(cfgEncoded),
+			RuleEvaluatorQueryConfigFilename:         string(queryEncoded),
+			RuleEvaluatorRemoteWriteConfigFilename:   string(rwEncoded),
+			RuleEvaluatorAlertmanagersConfigFilename: string(amEncoded),
 		},
 	}
 	return cm, secretData, nil
 }
 
-// ensureRuleEvaluatorSecrets reconciles the Secrets for rule-evaluator.
-func (r *operatorConfigReconciler) ensureRuleEvaluatorSecrets(ctx context.Context, data map[string][]byte) error {
-	secret := &corev1.Secret{
-		Name:        RulesSecretName,
-		Namespace:   r.opts.OperatorNamespace,
-		Annotations: componentAnnotations(),
-		Labels:      rulesLabels(),
-		Data:        make(map[string][]byte),
-	}
-	maps.Copy(secret.Data, data)
+// ensureRuleEvaluatorSecrets reconciles the Secrets for rule-evaluator and returns the
+// mirrored Secret's ResourceVersion, skipping no-op updates so the ResourceVersion only
+// advances when secret data or metadata actually changes.
+func (r *operatorConfigReconciler) ensureRuleEvaluatorSecrets(ctx context.Context, data map[string][]byte) (string, error) {
+	desiredData := make(map[string][]byte, len(data))
+	maps.Copy(desiredData, data)
+	desiredAnnotations := componentAnnotations()
+	desiredLabels := rulesLabels()
 
-	if err := r.client.Update(ctx, secret); apierrors.IsNotFound(err) {
-		if err := r.client.Create(ctx, secret); err != nil {
-			return fmt.Errorf("create rule-evaluator secrets: %w", err)
+	var existing corev1.Secret
+	err := r.client.Get(ctx, client.ObjectKey{Namespace: r.opts.OperatorNamespace, Name: RulesSecretName}, &existing)
+	if apierrors.IsNotFound(err) {
+		secret := &corev1.Secret{
+			Name:        RulesSecretName,
+			Namespace:   r.opts.OperatorNamespace,
+			Annotations: desiredAnnotations,
+			Labels:      desiredLabels,
+			Data:        desiredData,
 		}
-	} else if err != nil {
-		return fmt.Errorf("update rule-evaluator secrets: %w", err)
+		if err := r.client.Create(ctx, secret); err != nil {
+			return "", fmt.Errorf("create rule-evaluator secrets: %w", err)
+		}
+		return secret.ResourceVersion, nil
 	}
-	return nil
+	if err != nil {
+		return "", fmt.Errorf("get rule-evaluator secrets: %w", err)
+	}
+	if maps.EqualFunc(existing.Data, desiredData, bytes.Equal) &&
+		maps.Equal(existing.Annotations, desiredAnnotations) &&
+		maps.Equal(existing.Labels, desiredLabels) {
+		return existing.ResourceVersion, nil
+	}
+	existing.Annotations = desiredAnnotations
+	existing.Labels = desiredLabels
+	existing.Data = desiredData
+	if err := r.client.Update(ctx, &existing); err != nil {
+		return "", fmt.Errorf("update rule-evaluator secrets: %w", err)
+	}
+	return existing.ResourceVersion, nil
 }
 
 // ensureAlertmanagerConfigSecret copies the managed Alertmanager config secret from gmp-public.
@@ -532,27 +597,81 @@ func (r *operatorConfigReconciler) ensureAlertmanagerStatefulSet(ctx context.Con
 	return err
 }
 
-// ensureRuleEvaluatorDeployment reconciles the Deployment for rule-evaluator.
-func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Context) error {
+// ensureRuleEvaluatorDeployment reconciles the rule-evaluator Deployment's Thanos Ruler
+// CLI flags (external labels and alert query URL/template) and rolls pods when config or
+// mirrored secrets change.
+func (r *operatorConfigReconciler) ensureRuleEvaluatorDeployment(ctx context.Context, spec *monitoringv1.RuleEvaluatorSpec, configData map[string]string, secretResourceVersion string) error {
 	logger, _ := logr.FromContext(ctx)
 
 	var deploy appsv1.Deployment
 	err := r.client.Get(ctx, client.ObjectKey{Namespace: r.opts.OperatorNamespace, Name: NameRuleEvaluator}, &deploy)
-	// Some users deliberately not want to run the rule-evaluator. Only emit a warning but don't cause
-	// retries as this logic gets re-triggered anyway if the Deployment is created later.
+	// Some users deliberately do not want to run the rule-evaluator. Only emit a warning
+	// and do not retry, as this logic re-triggers if the Deployment is created later.
 	if apierrors.IsNotFound(err) {
 		logger.Error(err, "rule-evaluator Deployment does not exist")
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+
+	var evalContainer *corev1.Container
+	for i := range deploy.Spec.Template.Spec.Containers {
+		if deploy.Spec.Template.Spec.Containers[i].Name == RuleEvaluatorContainerName {
+			evalContainer = &deploy.Spec.Template.Spec.Containers[i]
+			break
+		}
+	}
+	if evalContainer == nil {
+		return fmt.Errorf("rule-evaluator Deployment missing container %q", RuleEvaluatorContainerName)
+	}
+	// Skip mutating legacy rule-evaluator Deployments during rolling upgrades before the
+	// Deployment switches to Thanos Ruler ("rule" subcommand).
+	if len(evalContainer.Args) == 0 || evalContainer.Args[0] != "rule" {
+		logger.Info("rule-evaluator Deployment is not running Thanos Ruler yet; skipping flag reconciliation")
+		return nil
+	}
+
+	orig := deploy.DeepCopy()
+
+	queryProjectID, _, _ := resolveLabels(r.opts.ProjectID, r.opts.Location, r.opts.Cluster, spec.ExternalLabels)
+	if spec.QueryProjectID != "" {
+		queryProjectID = spec.QueryProjectID
+	}
+
+	managedArgs, err := thanosRulerManagedArgs(spec.ExternalLabels, queryProjectID, spec.GeneratorURL)
+	if err != nil {
+		return fmt.Errorf("build rule-evaluator args: %w", err)
+	}
+	mergedArgs := mergeThanosRulerArgs(evalContainer.Args, managedArgs)
+	configHash := ruleEvaluatorConfigHash(configData, secretResourceVersion)
+
+	changed := false
+	if !slices.Equal(evalContainer.Args, mergedArgs) {
+		evalContainer.Args = mergedArgs
+		changed = true
+	}
+	if deploy.Spec.Template.Annotations == nil {
+		deploy.Spec.Template.Annotations = make(map[string]string)
+	}
+	if deploy.Spec.Template.Annotations[RuleEvaluatorConfigHashAnnotation] != configHash {
+		deploy.Spec.Template.Annotations[RuleEvaluatorConfigHashAnnotation] = configHash
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if err := r.client.Patch(ctx, &deploy, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("patch rule-evaluator Deployment: %w", err)
+	}
+	return nil
 }
 
-// makeAlertmanagerConfigs creates the alertmanager_config entries as described in
-// https://prometheus.io/docs/prometheus/latest/configuration/configuration/#alertmanager_config.
-func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, spec *monitoringv1.AlertingSpec) (promforkconfig.AlertmanagerConfigs, map[string][]byte, error) {
+// makeAlertmanagerConfigs creates the Thanos Ruler alertmanagers configuration entries as
+// described in https://thanos.io/tip/components/rule.md/#configuration.
+func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, spec *monitoringv1.AlertingSpec) ([]thanosAlertmanagerConfig, map[string][]byte, error) {
 	var (
-		err        error
-		configs    promforkconfig.AlertmanagerConfigs
+		configs    = []thanosAlertmanagerConfig{}
 		secretData = make(map[string][]byte)
 	)
 
@@ -560,53 +679,68 @@ func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, 
 		Namespace: r.opts.OperatorNamespace,
 		Name:      NameAlertmanager,
 	}
-	// If the default Alertmanager exists, append it to the list of spec.Alertmanagers.
+	// If the default Alertmanager exists, append it to the list of Alertmanagers.
 	var amSvc corev1.Service
-	if resourceErr := r.client.Get(ctx, amNamespacedName, &amSvc); resourceErr == nil {
-		// Alertmanager service should have one port defined, otherwise ignore.
-		if ports := amSvc.Spec.Ports; len(ports) > 0 {
-			// Assume first port on service is the correct endpoint.
-			port := ports[0].Port
-			svcDNSName := fmt.Sprintf("%s.%s:%d", amSvc.Name, amSvc.Namespace, port)
-			cfg := promforkconfig.DefaultAlertmanagerConfig
-			cfg.ServiceDiscoveryConfigs = discovery.Configs{
-				discovery.StaticConfig{
-					&targetgroup.Group{
-						Targets: []prommodel.LabelSet{{prommodel.AddressLabel: prommodel.LabelValue(svcDNSName)}},
-					},
-				},
-			}
-			configs = append(configs, &cfg)
+	if resourceErr := r.client.Get(ctx, amNamespacedName, &amSvc); resourceErr != nil {
+		if !apierrors.IsNotFound(resourceErr) {
+			return nil, nil, fmt.Errorf("get managed alertmanager service: %w", resourceErr)
 		}
+	} else if ports := amSvc.Spec.Ports; len(ports) > 0 {
+		// Alertmanager service should have one port defined, otherwise ignore.
+		port := ports[0].Port
+		configs = append(configs, thanosAlertmanagerConfig{
+			Scheme:          "http",
+			Timeout:         "10s",
+			APIVersion:      "v2",
+			StaticAddresses: []string{fmt.Sprintf("dns+%s.%s.svc:%d", amSvc.Name, amSvc.Namespace, port)},
+		})
 	}
 
 	for _, am := range spec.Alertmanagers {
-		// The upstream struct is lacking the omitempty field on the API version. Thus it looks
-		// like we explicitly set it to empty (invalid) even if left empty after marshalling.
-		// Thus we initialize the config with defaulting. Similar applies for the embedded HTTPConfig.
-		cfg := promforkconfig.DefaultAlertmanagerConfig
-
+		cfg := thanosAlertmanagerConfig{
+			Scheme:     "http",
+			Timeout:    "10s",
+			APIVersion: "v2",
+		}
 		if am.PathPrefix != "" {
 			cfg.PathPrefix = am.PathPrefix
 		}
 		if am.Scheme != "" {
+			if am.Scheme != "http" && am.Scheme != "https" {
+				return nil, nil, fmt.Errorf("alertmanager %s/%s: unsupported scheme %q: must be \"http\" or \"https\"", am.Namespace, am.Name, am.Scheme)
+			}
 			cfg.Scheme = am.Scheme
 		}
 		if am.APIVersion != "" {
-			cfg.APIVersion = promforkconfig.AlertmanagerAPIVersion(am.APIVersion)
+			if am.APIVersion != "v1" && am.APIVersion != "v2" {
+				return nil, nil, fmt.Errorf("alertmanager %s/%s: unsupported API version %q: must be \"v1\" or \"v2\"", am.Namespace, am.Name, am.APIVersion)
+			}
+			cfg.APIVersion = am.APIVersion
 		}
-
-		// Timeout, APIVersion, PathPrefix, and Scheme all resort to defaults if left unspecified.
 		if am.Timeout != "" {
-			cfg.Timeout, err = prommodel.ParseDuration(am.Timeout)
-			if err != nil {
+			if _, err := prommodel.ParseDuration(am.Timeout); err != nil {
 				return nil, nil, fmt.Errorf("invalid timeout: %w", err)
 			}
+			cfg.Timeout = am.Timeout
 		}
+
+		// Resolve Kubernetes Service targets via Thanos DNS service discovery.
+		switch {
+		case am.Port.IntVal != 0:
+			cfg.StaticAddresses = []string{fmt.Sprintf("dns+%s.%s.svc:%d", am.Name, am.Namespace, am.Port.IntVal)}
+		case am.Port.StrVal != "":
+			cfg.StaticAddresses = []string{fmt.Sprintf("dnssrv+_%s._tcp.%s.%s.svc", am.Port.StrVal, am.Name, am.Namespace)}
+		default:
+			return nil, nil, fmt.Errorf("alertmanager %s/%s: port must be specified", am.Namespace, am.Name)
+		}
+
+		var httpCfg thanosHTTPClientCfg
+		hasHTTPConfig := false
+
 		// Authorization.
 		if am.Authorization != nil {
-			cfg.HTTPClientConfig.Authorization = &promcommonconfig.Authorization{
-				Type: am.Authorization.Type,
+			if am.Authorization.Type != "" && !strings.EqualFold(am.Authorization.Type, "Bearer") {
+				return nil, nil, fmt.Errorf("unsupported alertmanager authorization type %q: Thanos Ruler supports Bearer tokens", am.Authorization.Type)
 			}
 			if c := am.Authorization.Credentials; c != nil {
 				b, err := getSecretKeyBytes(ctx, r.client, r.opts.PublicNamespace, c)
@@ -614,29 +748,24 @@ func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, 
 					return nil, nil, err
 				}
 				p := pathForSelector(r.opts.PublicNamespace, &monitoringv1.SecretOrConfigMap{Secret: c})
-
 				secretData[p] = b
-				cfg.HTTPClientConfig.Authorization.CredentialsFile = path.Join(secretsDir, p)
+				httpCfg.BearerTokenFile = path.Join(secretsDir, p)
+				hasHTTPConfig = true
 			}
 		}
+
 		// TLS config.
 		if am.TLS != nil {
-			minVersion, err := monitoringv1.TLSVersionFromString(am.TLS.MinVersion)
-			if err != nil {
-				return nil, nil, fmt.Errorf("unable to convert TLS min version: %w", err)
-			}
-			maxVersion, err := monitoringv1.TLSVersionFromString(am.TLS.MaxVersion)
-			if err != nil {
-				return nil, nil, fmt.Errorf("unable to convert TLS min version: %w", err)
+			// Thanos clientconfig.TLSConfig uses yaml.UnmarshalStrict and does not support
+			// min_version or max_version; reject them explicitly rather than silently dropping.
+			if am.TLS.MinVersion != "" || am.TLS.MaxVersion != "" {
+				return nil, nil, fmt.Errorf("alertmanager %s/%s: TLS minVersion/maxVersion are not supported by Thanos Ruler", am.Namespace, am.Name)
 			}
 
-			tlsCfg := promcommonconfig.TLSConfig{
+			tlsCfg := &thanosTLSConfig{
 				InsecureSkipVerify: am.TLS.InsecureSkipVerify,
 				ServerName:         am.TLS.ServerName,
-				MinVersion:         minVersion,
-				MaxVersion:         maxVersion,
 			}
-
 			if am.TLS.CA != nil {
 				p := pathForSelector(r.opts.PublicNamespace, am.TLS.CA)
 				b, err := getSecretOrConfigMapBytes(ctx, r.client, r.opts.PublicNamespace, am.TLS.CA)
@@ -665,64 +794,14 @@ func (r *operatorConfigReconciler) makeAlertmanagerConfigs(ctx context.Context, 
 				tlsCfg.KeyFile = path.Join(secretsDir, p)
 			}
 
-			cfg.HTTPClientConfig.TLSConfig = tlsCfg
+			httpCfg.TLSConfig = tlsCfg
+			hasHTTPConfig = true
 		}
 
-		// Configure discovery of AM endpoints via Kubernetes API.
-		cfg.ServiceDiscoveryConfigs = discovery.Configs{
-			&discoverykube.SDConfig{
-				// Must instantiate a default client config explicitly as the follow_redirects
-				// field lacks the omitempty tag. Thus it looks like we explicitly set it to false
-				// even if left empty after marshalling.
-				HTTPClientConfig: promcommonconfig.DefaultHTTPClientConfig,
-				Role:             discoverykube.RoleEndpoint,
-				NamespaceDiscovery: discoverykube.NamespaceDiscovery{
-					Names: []string{am.Namespace},
-				},
-			},
+		if hasHTTPConfig {
+			cfg.HTTPConfig = &httpCfg
 		}
-		svcNameRE, err := relabel.NewRegexp(am.Name)
-		if err != nil {
-			return nil, nil, fmt.Errorf("cannot build regex from service name %q: %w", am.Name, err)
-		}
-		cfg.RelabelConfigs = append(cfg.RelabelConfigs, &relabel.Config{
-			Action:       relabel.Keep,
-			SourceLabels: prommodel.LabelNames{"__meta_kubernetes_endpoints_name"},
-			Regex:        svcNameRE,
-		})
-		if am.Port.StrVal != "" {
-			re, err := relabel.NewRegexp(am.Port.String())
-			if err != nil {
-				return nil, nil, fmt.Errorf("cannot build regex from port %q: %w", am.Port.String(), err)
-			}
-			cfg.RelabelConfigs = append(cfg.RelabelConfigs, &relabel.Config{
-				Action:       relabel.Keep,
-				SourceLabels: prommodel.LabelNames{"__meta_kubernetes_endpoint_port_name"},
-				Regex:        re,
-			})
-		} else if am.Port.IntVal != 0 {
-			// The endpoints object does not provide a meta label for the port number. If the endpoint
-			// is backed by a pod we can inspect the pod port number label, but to make it work in general
-			// we simply override the port in the address label.
-			// If the endpoints has multiple ports, this will create duplicate targets but they will be
-			// deduplicated by the discovery engine.
-			re, err := relabel.NewRegexp(`(.+):\d+`)
-			if err != nil {
-				return nil, nil, fmt.Errorf("building address regex failed: %w", err)
-			}
-			cfg.RelabelConfigs = append(cfg.RelabelConfigs, &relabel.Config{
-				Action:       relabel.Replace,
-				SourceLabels: prommodel.LabelNames{"__address__"},
-				Regex:        re,
-				TargetLabel:  "__address__",
-				Replacement:  fmt.Sprintf("$1:%d", am.Port.IntVal),
-			})
-		}
-
-		// TODO(pintohutch): add support for basic_auth, oauth2, proxy_url, follow_redirects.
-
-		// Append to alertmanagers config array.
-		configs = append(configs, &cfg)
+		configs = append(configs, cfg)
 	}
 
 	return configs, secretData, nil

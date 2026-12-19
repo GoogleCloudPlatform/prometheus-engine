@@ -135,6 +135,8 @@ func main() {
 		// feature.
 		cleanupAnnotKey = flag.String("cleanup-unless-annotation-key", "",
 			"Clean up operator-managed workloads without the provided annotation key.")
+		disableRuleEvaluatorGCMAuth = flag.Bool("rules.debug.disable-auth", false,
+			"Disable Google IAM authentication in generated Thanos Ruler query and remote-write configs (for debugging/testing).")
 	)
 	flag.Parse()
 
@@ -164,13 +166,14 @@ func main() {
 	metrics.MustRegister(versioninfo.NewCollector("operator")) // Add build_info metric.
 
 	op, err := operator.New(logger, cfg, operator.Options{
-		ProjectID:         *projectID,
-		Location:          *location,
-		Cluster:           *cluster,
-		OperatorNamespace: *operatorNamespace,
-		PublicNamespace:   *publicNamespace,
-		ProbeAddr:         *probeAddr,
-		CleanupAnnotKey:   *cleanupAnnotKey,
+		ProjectID:                   *projectID,
+		Location:                    *location,
+		Cluster:                     *cluster,
+		OperatorNamespace:           *operatorNamespace,
+		PublicNamespace:             *publicNamespace,
+		ProbeAddr:                   *probeAddr,
+		CleanupAnnotKey:             *cleanupAnnotKey,
+		DisableRuleEvaluatorGCMAuth: *disableRuleEvaluatorGCMAuth,
 	})
 	if err != nil {
 		logger.Error(err, "instantiating operator failed")

@@ -17,11 +17,13 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"strings"
+	"slices"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/prometheus-engine/e2e/kube"
 	"github.com/GoogleCloudPlatform/prometheus-engine/pkg/operator"
 	monitoringv1 "github.com/GoogleCloudPlatform/prometheus-engine/pkg/operator/apis/monitoring/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -126,7 +128,25 @@ func TestOperatorConfigVPAUnavailable(t *testing.T) {
 			}
 			return false, fmt.Errorf("get rule-evaluator config: %w", err)
 		}
-		return strings.Contains(cm.Data["config.yaml"], fmt.Sprintf("%s: %s", externalLabelKey, externalLabelValue)), nil
+		if cm.Data[operator.RuleEvaluatorQueryConfigFilename] == "" {
+			return false, nil
+		}
+
+		var deploy appsv1.Deployment
+		if err := kubeClient.Get(ctx, client.ObjectKey{
+			Namespace: operator.DefaultOperatorNamespace,
+			Name:      operator.NameRuleEvaluator,
+		}, &deploy); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get rule-evaluator deployment: %w", err)
+		}
+		container, err := kube.DeploymentContainer(&deploy, operator.RuleEvaluatorContainerName)
+		if err != nil {
+			return false, err
+		}
+		return slices.Contains(container.Args, fmt.Sprintf("--label=%s=%q", externalLabelKey, externalLabelValue)), nil
 	}); err != nil {
 		t.Fatalf("waiting for vertical pod autoscaling warning events and rule-evaluator config: %s", err)
 	}

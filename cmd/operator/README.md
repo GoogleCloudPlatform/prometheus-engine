@@ -100,6 +100,8 @@ Usage of operator:
     	Project ID of the cluster. May be left empty on GKE.
   -public-namespace string
     	Namespace in which the operator reads user-provided resources. (default "gmp-public")
+  -rules.debug.disable-auth
+    	Disable Google IAM authentication in generated Thanos Ruler query and remote-write configs (for debugging/testing).
   -tls-cert-base64 string
     	Deprecated: no-op. The operator no longer serves admission webhooks.
   -tls-key-base64 string

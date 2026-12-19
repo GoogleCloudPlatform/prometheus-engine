@@ -20,11 +20,13 @@ on:
       - .github/renovate.json5
       - hack/test-renovate.js
       - .github/workflows/check-renovate.yml
+      - charts/values.global.yaml
   pull_request:
     paths:
       - .github/renovate.json5
       - hack/test-renovate.js
       - .github/workflows/check-renovate.yml
+      - charts/values.global.yaml
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

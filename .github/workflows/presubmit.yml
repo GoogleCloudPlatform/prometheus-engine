@@ -46,7 +46,7 @@ jobs:
       # All binaries except the frontend: the image that builds its UI exists
       # for amd64 only. The release-build job cross-compiles and verifies the
       # arm64 frontend.
-      BINARIES: config-reloader datasource-syncer gmp-migrate operator rule-evaluator go-synthetic
+      BINARIES: config-reloader datasource-syncer gmp-migrate operator thanos go-synthetic
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

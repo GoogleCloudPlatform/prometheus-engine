@@ -27,13 +27,26 @@ metadata:
   labels:
     app.kubernetes.io/name: rule-evaluator
 data:
-  config.yaml: |
-    global:
-      external_labels: {}
-      evaluation_interval: 60s
-
-    rule_files:
-    - "/etc/rules/*.yaml"
+  query.yaml: |
+    - scheme: https
+      path_prefix: /v1/projects/PROJECT_ID/location/global/prometheus
+      static_configs:
+        - monitoring.googleapis.com:443
+      http_config:
+        google_iam: {}
+  remote-write.yaml: |
+    remote_write:
+      - name: google_cloud
+        url: https://monitoring.googleapis.com/v1/prometheus/api/v2/write
+        protobuf_message: io.prometheus.write.v2.Request
+        mode: stateless-st
+        send_native_histograms: true
+        queue_config:
+          max_samples_per_send: 200
+          retry_on_http_429: true
+        google_iam: {}
+  alertmanagers.yaml: |
+    alertmanagers: []
 ---
 # Source: rule-evaluator/templates/configmaps.yaml
 apiVersion: v1
@@ -125,18 +138,28 @@ spec:
       initContainers:
       - name: config-init
         image: gke.gcr.io/gke-distroless/bash:gke_distroless_20261124.00_p0
-        command: ['/bin/bash', '-c', 'rm -rf /prometheus/config_out/* /prometheus/rules_out/* && touch /prometheus/config_out/config.yaml']
+        command: ['/bin/bash', '-c', 'rm -rf /prometheus/rules_out/*']
         volumeMounts:
-        - name: config-out
-          mountPath: /prometheus/config_out
         - name: rules-out
           mountPath: /prometheus/rules_out
       containers:
       - name: evaluator
-        image: gke.gcr.io/prometheus-engine/rule-evaluator:v0.17.3-gke.0
+        image: gke.gcr.io/prometheus-engine/thanos:v0.17.3-gke.0
         args:
-        - "--config.file=/prometheus/config_out/config.yaml"
-        - "--web.listen-address=:9092"
+        - rule
+        - --http-address=:9092
+        - --grpc-address=127.0.0.1:10901
+        - --data-dir=/prometheus/data
+        - --rule-file=/etc/rules/*.yaml
+        - --query.config-file=/prometheus/config/query.yaml
+        - --query.only-prometheus-params
+        - --remote-write.config-file=/prometheus/config/remote-write.yaml
+        - --alertmanagers.config-file=/prometheus/config/alertmanagers.yaml
+        - --enable-feature=metadata-wal-records,st-storage
+        - --restore-ignored-label=project_id
+        - --restore-ignored-label=location
+        - --restore-ignored-label=cluster
+        - --log.format=json
         ports:
         - name: r-eval-metrics
           containerPort: 9092
@@ -147,9 +170,11 @@ spec:
             cpu: 1m
             memory: 16M
         volumeMounts:
-        - name: config-out
+        - name: config
           readOnly: true
-          mountPath: /prometheus/config_out
+          mountPath: /prometheus/config
+        - name: data
+          mountPath: /prometheus/data
         - name: rules-out
           readOnly: true
           mountPath: /etc/rules
@@ -161,8 +186,6 @@ spec:
           httpGet:
             port: r-eval-metrics
             path: /-/ready
-          # Readiness attempts a query round-trip so we need a more generous timeout.
-          timeoutSeconds: 5
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -173,8 +196,6 @@ spec:
       - name: config-reloader
         image: gke.gcr.io/prometheus-engine/config-reloader:v0.17.3-gke.0
         args:
-        - --config-file=/prometheus/config/config.yaml
-        - --config-file-output=/prometheus/config_out/config.yaml
         - --config-dir=/etc/rules
         - --config-dir-output=/prometheus/rules_out
         - --reload-url=http://127.0.0.1:9092/-/reload
@@ -195,11 +216,6 @@ spec:
             cpu: 1m
             memory: 4M
         volumeMounts:
-        - name: config
-          readOnly: true
-          mountPath: /prometheus/config
-        - name: config-out
-          mountPath: /prometheus/config_out
         - name: rules
           readOnly: true
           mountPath: /etc/rules
@@ -216,7 +232,7 @@ spec:
       - name: config
         configMap:
           name: rule-evaluator
-      - name: config-out
+      - name: data
         emptyDir: {}
       - name: rules
         configMap:

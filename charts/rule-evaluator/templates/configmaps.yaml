@@ -20,13 +20,26 @@ metadata:
   labels:
     {{- include "rule-evaluator.labels" . | nindent 4 }}
 data:
-  config.yaml: |
-    global:
-      external_labels: {}
-      evaluation_interval: 60s
-
-    rule_files:
-    - "/etc/rules/*.yaml"
+  query.yaml: |
+    - scheme: https
+      path_prefix: /v1/projects/PROJECT_ID/location/global/prometheus
+      static_configs:
+        - monitoring.googleapis.com:443
+      http_config:
+        google_iam: {}
+  remote-write.yaml: |
+    remote_write:
+      - name: google_cloud
+        url: https://monitoring.googleapis.com/v1/prometheus/api/v2/write
+        protobuf_message: io.prometheus.write.v2.Request
+        mode: stateless-st
+        send_native_histograms: true
+        queue_config:
+          max_samples_per_send: 200
+          retry_on_http_429: true
+        google_iam: {}
+  alertmanagers.yaml: |
+    alertmanagers: []
 ---
 apiVersion: v1
 kind: ConfigMap
