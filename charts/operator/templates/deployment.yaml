@@ -32,6 +32,8 @@ spec:
     metadata:
       labels:
         {{- include "prometheus-engine.operator.templateLabels" . | nindent 8 }}
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
     spec:
       serviceAccountName: {{ include "prometheus-engine.operator.serviceAccountName" . }}
       automountServiceAccountToken: true
