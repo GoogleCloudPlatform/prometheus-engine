@@ -46,6 +46,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -69,6 +70,7 @@ const (
 	rulesDir                     = "/etc/rules"
 	secretsDir                   = "/etc/secrets"
 	AlertmanagerConfigKey        = "config.yaml"
+	AlertmanagerSilencesKey      = "silences"
 )
 
 // Collector Kubernetes Deployment extraction/detection.
@@ -458,12 +460,21 @@ func (r *operatorConfigReconciler) ensureAlertmanagerConfigSecret(ctx context.Co
 		secret.Data[AlertmanagerConfigKey] = b
 	}
 
-	if err := r.client.Update(ctx, secret); apierrors.IsNotFound(err) {
-		if err := r.client.Create(ctx, secret); err != nil {
-			return fmt.Errorf("create alertmanager config secret: %w", err)
+	// Preserve persisted Alertmanager silences managed by alertmanagerSilenceSyncer
+	// and skip redundant Secret writes when config.yaml and metadata are unchanged.
+	desired := secret
+	secret = &corev1.Secret{Name: AlertmanagerSecretName, Namespace: r.opts.OperatorNamespace}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.client, secret, func() error {
+		secret.Annotations = desired.Annotations
+		secret.Labels = desired.Labels
+		silences, hasSilences := secret.Data[AlertmanagerSilencesKey]
+		secret.Data = map[string][]byte{AlertmanagerConfigKey: desired.Data[AlertmanagerConfigKey]}
+		if hasSilences {
+			secret.Data[AlertmanagerSilencesKey] = silences
 		}
-	} else if err != nil {
-		return fmt.Errorf("update alertmanager config secret: %w", err)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("reconcile alertmanager config secret: %w", err)
 	}
 	return nil
 }
