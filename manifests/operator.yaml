@@ -530,6 +530,8 @@ spec:
         app.kubernetes.io/name: gmp-operator
         app.kubernetes.io/part-of: gmp
         app.kubernetes.io/version: 0.17.3
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
     spec:
       serviceAccountName: operator
       automountServiceAccountToken: true
