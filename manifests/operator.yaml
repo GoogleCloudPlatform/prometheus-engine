@@ -583,6 +583,12 @@ spec:
           periodSeconds: 10
       affinity:
         nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: sandbox.gke.io/runtime
+                operator: DoesNotExist
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
             - matchExpressions:
@@ -605,6 +611,10 @@ spec:
       - value: "arm64"
         effect: "NoSchedule"
         key: "kubernetes.io/arch"
+        operator: "Equal"
+      - value: "microvm"
+        effect: "NoSchedule"
+        key: "sandbox.gke.io/runtime"
         operator: "Equal"
       securityContext:
         runAsGroup: 1000
@@ -763,6 +773,12 @@ spec:
           secretName: rules
       affinity:
         nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: sandbox.gke.io/runtime
+                operator: DoesNotExist
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
             - matchExpressions:
@@ -785,6 +801,10 @@ spec:
       - value: "arm64"
         effect: "NoSchedule"
         key: "kubernetes.io/arch"
+        operator: "Equal"
+      - value: "microvm"
+        effect: "NoSchedule"
+        key: "sandbox.gke.io/runtime"
         operator: "Equal"
       securityContext:
         runAsGroup: 1000
@@ -918,6 +938,12 @@ spec:
         emptyDir: {}
       affinity:
         nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: sandbox.gke.io/runtime
+                operator: DoesNotExist
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
             - matchExpressions:
@@ -940,6 +966,10 @@ spec:
       - value: "arm64"
         effect: "NoSchedule"
         key: "kubernetes.io/arch"
+        operator: "Equal"
+      - value: "microvm"
+        effect: "NoSchedule"
+        key: "sandbox.gke.io/runtime"
         operator: "Equal"
       securityContext:
         runAsGroup: 1000
