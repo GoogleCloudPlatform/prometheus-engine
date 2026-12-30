@@ -359,6 +359,9 @@ func (o *Operator) Run(ctx context.Context, registry prometheus.Registerer) erro
 	if err := setupTargetStatusPoller(o, registry, o.opts.CollectorHTTPClient); err != nil {
 		return fmt.Errorf("setup target status processor: %w", err)
 	}
+	if err := setupAlertmanagerSilenceSyncer(o); err != nil {
+		return fmt.Errorf("setup alertmanager silence syncer: %w", err)
+	}
 
 	o.logger.Info("starting GMP operator")
 	return o.manager.Start(ctx)
