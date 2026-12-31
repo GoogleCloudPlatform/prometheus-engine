@@ -16,10 +16,10 @@ This will:
 - Tidy all `go.mod` files using `go mod tidy`.
 - Format all Go files using `go fmt ./...`.
 - Format all Markdown files using `mdox fmt`.
-- Format bash scripts (`ops/gmpctl/lib.sh`, `hack/presubmit.sh`) using `shfmt`.
+- Format the Bash scripts listed in `reformat()` in `hack/presubmit.sh` using `shfmt`.
 
-### Option 2: Run golangci-lint
-Verifies codebase conventions and checks for code issues:
+### Option 2: Run linters
+Verifies Go codebase conventions (`make lint-go` via `golangci-lint`) and Kubernetes API types under `pkg/operator/apis/` (`make lint-api` via `kube-api-linter`):
 ```bash
 make lint
 ```
