@@ -19,7 +19,6 @@ linters:
     - containedctx
     - contextcheck
     - cyclop
-    - depguard
     - err113
     - errorlint
     - exhaustive
@@ -66,6 +65,15 @@ linters:
     - wsl
     - wsl_v5
   settings:
+    depguard:
+      rules:
+        main:
+          list-mode: lax
+          deny:
+            - pkg: gopkg.in/yaml.v2
+              desc: Use go.yaml.in/yaml/v4 instead of archived gopkg.in/yaml.v2.
+            - pkg: gopkg.in/yaml.v3
+              desc: Use go.yaml.in/yaml/v4 instead of archived gopkg.in/yaml.v3.
     godot:
       scope: all
       exclude:
