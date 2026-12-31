@@ -119,7 +119,7 @@ This repository contains multiple Go modules (`go.mod`, `tools/go.mod`, `ops/gmp
 Refer to the repository's task guides under [`.gemini/skills/`](./.gemini/skills/) for detailed execution steps:
 
 * **Linting, Formatting & Conform**: [`.gemini/skills/lint-and-format.md`](./.gemini/skills/lint-and-format.md)
-  * `make lint`: Run `golangci-lint` (`make lint-go`) and `kube-api-linter` (`make lint-api`).
+  * `make lint` — Run `golangci-lint` (`make lint-go`) and `kube-api-linter` (`make lint-api`).
   * `make conform` — Validate commit messages against `.conform.yaml`.
   * `./hack/presubmit.sh format` — Tidy all `go.mod`s, run `go fmt`, `mdox fmt`, and `shfmt`.
 * **Code & Manifest Regeneration**: [`.gemini/skills/code-generation.md`](./.gemini/skills/code-generation.md)
