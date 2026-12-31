@@ -47,7 +47,7 @@ CI enforces a clean working tree after running code generation and formatting (`
   * Go API types under `pkg/operator/apis/monitoring/v1/` -> regenerates `pkg/operator/generated/`, `charts/operator/crds/`, `manifests/setup.yaml`, and `doc/api.md`.
   * Helm templates/values under `charts/` -> regenerates `manifests/*.yaml` and `cmd/datasource-syncer/datasource-syncer.yaml`.
   * Any `*.md` file at the root, `cmd/**/*.md`, or `ops/gmpctl/*.md` -> formatted via `mdox fmt --soft-wraps`.
-  * Bash scripts (`hack/presubmit.sh`, `ops/gmpctl/lib.sh`) -> formatted via `shfmt -l -w`.
+  * Bash scripts listed in `reformat()` in `hack/presubmit.sh` -> formatted via `shfmt -l -w`.
 * **Fast local formatting**:
 
   ```bash
@@ -82,7 +82,7 @@ Code is checked with `golangci-lint` (`make lint-go`) using [`.golangci.yml`](./
 3. **Deterministic Reconciler & Collector Output**:
    Never rely on Go map iteration order or unsorted Kubernetes list orders when generating Secret data, collector configs, or CRD statuses. Always sort slices deterministically (e.g., `slices.SortFunc`) so reconcilers do not trigger spurious resource updates.
 4. **Defensive Error & Nil Handling**:
-   * Check for nil pointers when iterating over optional CRD/relabel pointer slices.
+   * Check nullable unmarshaled CRD pointer fields for nil, and avoid speculative nil checks on elements of internally constructed pointer slices or caller-validated interface parameters in internal helpers (where a plain `== nil` check also misses typed nils).
    * When polling Kubernetes API resources in `e2e/` or `pkg/operator/`, only ignore transient `apierrors.IsNotFound(err)` errors rather than swallowing all errors (so RBAC or validation errors fail immediately).
 5. **Go Language Idioms & Test Contexts**:
    * In tests, use `t.Context()` rather than `context.Background()` so test contexts are automatically canceled when the test finishes.
@@ -119,7 +119,7 @@ This repository contains multiple Go modules (`go.mod`, `tools/go.mod`, `ops/gmp
 Refer to the repository's task guides under [`.gemini/skills/`](./.gemini/skills/) for detailed execution steps:
 
 * **Linting, Formatting & Conform**: [`.gemini/skills/lint-and-format.md`](./.gemini/skills/lint-and-format.md)
-  * `make lint` — Run `golangci-lint`.
+  * `make lint` — Run `golangci-lint` (`make lint-go`) and `kube-api-linter` (`make lint-api`).
   * `make conform` — Validate commit messages against `.conform.yaml`.
   * `./hack/presubmit.sh format` — Tidy all `go.mod`s, run `go fmt`, `mdox fmt`, and `shfmt`.
 * **Code & Manifest Regeneration**: [`.gemini/skills/code-generation.md`](./.gemini/skills/code-generation.md)
