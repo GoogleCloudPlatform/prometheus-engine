@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -211,6 +213,62 @@ func TestBuildUpdateDataSourceRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadGrafanaAPIToken(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+		fail    bool
+	}{
+		{
+			name:    "no surrounding whitespace",
+			content: "token",
+			want:    "token",
+		},
+		{
+			name:    "trailing newline",
+			content: "token\n",
+			want:    "token",
+		},
+		{
+			name:    "trailing carriage return and newline",
+			content: "token\r\n",
+			want:    "token",
+		},
+		{
+			name:    "empty file",
+			content: "",
+			fail:    true,
+		},
+		{
+			name:    "only whitespace",
+			content: " \n",
+			fail:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readGrafanaAPIToken(path)
+			if (err != nil) != tt.fail {
+				t.Fatalf("readGrafanaAPIToken() error = %v, want error: %t", err, tt.fail)
+			}
+			if !tt.fail && got != tt.want {
+				t.Errorf("readGrafanaAPIToken() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		if _, err := readGrafanaAPIToken(filepath.Join(t.TempDir(), "missing")); err == nil {
+			t.Error("readGrafanaAPIToken() succeeded, want error")
+		}
+	})
 }
 
 func TestGetOAuth2Token(t *testing.T) {

@@ -88,12 +88,12 @@ func main() {
 	}
 
 	if *grafanaAPITokenFilepath != "" {
-		b, err := os.ReadFile(*grafanaAPITokenFilepath)
+		token, err := readGrafanaAPIToken(*grafanaAPITokenFilepath)
 		if err != nil {
 			logger.Error("could not read grafana-api-token-filepath", "err", err)
 			os.Exit(1)
 		}
-		*grafanaAPIToken = string(b)
+		*grafanaAPIToken = token
 	}
 
 	if *grafanaAPIToken == "" {
@@ -189,6 +189,21 @@ var (
 	// newDefaultTokenSource is replaced in tests.
 	newDefaultTokenSource = google.DefaultTokenSource
 )
+
+// readGrafanaAPIToken reads the Grafana API token from the given file. Surrounding
+// whitespace, such as a trailing newline, is removed because it is not valid in
+// the Authorization header.
+func readGrafanaAPIToken(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(b))
+	if token == "" {
+		return "", fmt.Errorf("file %q does not contain a token", path)
+	}
+	return token, nil
+}
 
 // getOAuth2Token generates an OAuth token based if a JSON file is provided or it will use the default credentials.
 func getOAuth2Token(ctx context.Context, logger *slog.Logger, credentialsFile string) (string, error) {
