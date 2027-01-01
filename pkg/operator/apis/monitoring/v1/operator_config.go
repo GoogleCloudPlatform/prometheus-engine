@@ -59,6 +59,10 @@ func (c *CollectionSpec) ScrapeConfigs() ([]*promconfig.ScrapeConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid scrape interval: %w", err)
 	}
+	// Set Regex to relabel.DefaultRelabelConfig.Regex on each rule (this path
+	// bypasses buildPrometheusScrapeConfig): a nil Regexp fails IsZero(), so
+	// omitempty keeps it and MarshalYAML emits "regex: null", which Prometheus
+	// unmarshals as MustNewRegexp("") (matching only empty strings) instead of "(.*)".
 	relabelCfgs := func(instanceReplacement string) []*relabel.Config {
 		return []*relabel.Config{
 			{
