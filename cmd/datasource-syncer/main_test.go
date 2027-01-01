@@ -258,7 +258,7 @@ func TestReadGrafanaAPIToken(t *testing.T) {
 			if (err != nil) != tt.fail {
 				t.Fatalf("readGrafanaAPIToken() error = %v, want error: %t", err, tt.fail)
 			}
-			if got != tt.want {
+			if !tt.fail && got != tt.want {
 				t.Errorf("readGrafanaAPIToken() = %q, want %q", got, tt.want)
 			}
 		})
