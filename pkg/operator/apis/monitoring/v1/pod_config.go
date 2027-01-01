@@ -476,9 +476,9 @@ func convertRelabelingRule(r RelabelingRule) (*relabel.Config, error) {
 	// if no explicit value is provided.
 	re := relabel.MustNewRegexp(`(.*)`)
 
-	// We must only set the regex if its not empty. Like in other cases, the Prometheus code does
-	// not setup the structs correctly and this would default to the string "null" when marshalled,
-	// which is then interpreted as a regex again when read by Prometheus.
+	// Only set rcfg.Regex when r.Regex is non-empty (relabel.NewRegexp("") would
+	// compile an empty-only matcher). When left unset, buildPrometheusScrapeConfig
+	// populates relabel.DefaultRelabelConfig.Regex before YAML marshaling.
 	if r.Regex != "" {
 		var err error
 		re, err = relabel.NewRegexp(r.Regex)

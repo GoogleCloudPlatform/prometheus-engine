@@ -155,6 +155,10 @@ func buildPrometheusScrapeConfig(jobName string, discoverCfgs discovery.Configs,
 		metricRelabelCfgs = append(metricRelabelCfgs, rcfg)
 	}
 
+	// Populate unset Regex with relabel.DefaultRelabelConfig.Regex:
+	// relabel.Regexp.IsZero() is only true for that default pointer, so a nil
+	// Regexp is not skipped by omitempty and MarshalYAML emits "regex: null",
+	// which Prometheus unmarshals as MustNewRegexp("") (empty-only) instead of "(.*)".
 	for _, c := range relabelCfgs {
 		if c != nil && c.Regex.Regexp == nil {
 			c.Regex = relabel.DefaultRelabelConfig.Regex
