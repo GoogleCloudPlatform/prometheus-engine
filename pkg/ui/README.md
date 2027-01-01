@@ -65,7 +65,7 @@ to recreate the override files in the event of bigger base UI changes.
 
 The recreation of the override flow could look like this:
 
-1. Use file diff (e.g. online) between original and overriden file to understand changes to apply.
+1. Use file diff (e.g. online) between original and overridden file to understand changes to apply.
 2. Copy new original file from base. 
 3. Looking on diff apply manually changes.
 4. Use [`bash pkg/ui/lint-override.sh`](/pkg/ui/lint-override.sh) to format code.
